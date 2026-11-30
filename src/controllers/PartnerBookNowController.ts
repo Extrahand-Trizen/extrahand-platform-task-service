@@ -25,6 +25,7 @@ import {
   BookNowAutoAssignService,
   isBookNowOfferBeforeScheduledStart,
 } from '../services/BookNowAutoAssignService';
+import { isDeliveryPartner } from '../services/QcOrderAutoAssignService';
 import { undispatchedBookNowOfferFilter } from '../utils/bookNowOfferState';
 import { partnerOfferTaskMongoFilter } from '../utils/partnerOfferTasks';
 
@@ -317,28 +318,68 @@ export class PartnerBookNowController {
       if (partnerProfile) profileId = partnerProfile._id;
     }
 
-    if (!partnerProfile || !hasDeliveryLogisticsCategory(partnerProfile.partnerProfile)) {
+    if (!partnerProfile) {
       ApiResponse.success(res, [], 'Available Quick Commerce orders retrieved');
       return;
     }
 
-    // Fallback: resolve partner coordinates from profile if not passed in query
+    // Verify partner eligibility: approved status, delivery skills, active for QC, not on leave
+    {
+      const pp = partnerProfile.partnerProfile || {};
+      const roles: string[] = Array.isArray(partnerProfile.roles) ? partnerProfile.roles : [partnerProfile.role].filter(Boolean);
+      const isApproved = pp.status === 'approved' || roles.some((r) => ['delivery', 'delivery_partner'].includes(r));
+      if (!isApproved) {
+        logger.info(`[PartnerBookNow] getAvailableQcOrders: partner ${uid} not approved`);
+        ApiResponse.success(res, [], 'Available Quick Commerce orders retrieved');
+        return;
+      }
+      if (pp.onLeave === true) {
+        logger.info(`[PartnerBookNow] getAvailableQcOrders: partner ${uid} is on leave`);
+        ApiResponse.success(res, [], 'Available Quick Commerce orders retrieved');
+        return;
+      }
+      const isQcActive =
+        partnerProfile.activeForQCommerce !== false &&
+        pp.activeForQCommerce !== false &&
+        (partnerProfile.activeForQCommerce === true || pp.activeForQCommerce === true || pp.activeForQCommerceOrders === true);
+      if (!isQcActive) {
+        logger.info(`[PartnerBookNow] getAvailableQcOrders: partner ${uid} not active for Q-commerce`);
+        ApiResponse.success(res, [], 'Available Quick Commerce orders retrieved');
+        return;
+      }
+      if (!hasDeliveryLogisticsCategory(pp) || !isDeliveryPartner(partnerProfile)) {
+        logger.info(`[PartnerBookNow] getAvailableQcOrders: partner ${uid} does not have delivery partner role/skills`);
+        ApiResponse.success(res, [], 'Available Quick Commerce orders retrieved');
+        return;
+      }
+    }
+
+    // Fallback: resolve partner coordinates from live GPS location in profile if not passed in query
     if (
       (partnerLat === undefined || partnerLng === undefined || isNaN(partnerLat) || isNaN(partnerLng)) &&
       partnerProfile
     ) {
+      const liveLoc = (partnerProfile.location as { coordinates?: number[] } | undefined)?.coordinates
+        || (partnerProfile.currentLocation as { coordinates?: number[] } | undefined)?.coordinates
+        || (partnerProfile.liveLocation as { coordinates?: number[] } | undefined)?.coordinates;
       const homeLoc = (partnerProfile.homeLocation as { coordinates?: number[] } | undefined)?.coordinates;
-      const liveLoc = (partnerProfile.location as { coordinates?: number[] } | undefined)?.coordinates;
       const coords =
-        Array.isArray(liveLoc) && liveLoc.length === 2 && liveLoc[0] && liveLoc[1]
+        Array.isArray(liveLoc) && liveLoc.length === 2 && (liveLoc[0] !== 0 || liveLoc[1] !== 0)
           ? liveLoc
-          : Array.isArray(homeLoc) && homeLoc.length === 2 && homeLoc[0] && homeLoc[1]
+          : Array.isArray(homeLoc) && homeLoc.length === 2 && (homeLoc[0] !== 0 || homeLoc[1] !== 0)
           ? homeLoc
           : null;
       if (coords) {
         partnerLng = coords[0];
         partnerLat = coords[1];
       }
+    }
+
+    // Live GPS coordinates are required to calculate proximity
+    if (partnerLat === undefined || partnerLng === undefined || isNaN(partnerLat) || isNaN(partnerLng)) {
+      logger.info(`[PartnerBookNow] getAvailableQcOrders: no GPS location available for partner ${uid}`);
+      ApiResponse.success(res, [], 'Available Quick Commerce orders retrieved');
+      return;
     }
 
     // Connect to QC database

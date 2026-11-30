@@ -3070,7 +3070,12 @@ export class TaskService {
           qcUpdate.completedAt = now;
           qcUpdate.completionStatus = 'approved';
           qcUpdate.completionApprovedAt = now;
-          qcUpdate.fulfillmentStatus = 'HANDED_OVER';
+          // Only advance fulfillmentStatus to HANDED_OVER if order was already READY, or COMPLETED if already HANDED_OVER
+          if (qcOrder.fulfillmentStatus === 'HANDED_OVER') {
+            qcUpdate.fulfillmentStatus = 'COMPLETED';
+          } else if (qcOrder.fulfillmentStatus === 'READY') {
+            qcUpdate.fulfillmentStatus = 'HANDED_OVER';
+          }
         } else if (status === 'cancelled') {
           qcUpdate.cancelledAt = now;
           qcUpdate.cancelledById = profileId;

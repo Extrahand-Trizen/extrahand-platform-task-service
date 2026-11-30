@@ -3,7 +3,7 @@
  */
 
 /** Maximum distance (km) from partner location to seller shop for auto-assignment. */
-export const QC_SHOP_PROXIMITY_KM = 2.5;
+export const QC_SHOP_PROXIMITY_KM = 3.0;
 
 /** Maximum distance (km) from partner location to seller shop for available orders on partner home screen. */
 export const QC_AVAILABLE_ORDERS_MAX_DISTANCE_KM = 3.0;
