@@ -14,6 +14,34 @@ export const QC_DEFAULT_DELIVERY_FEE_INR = 29;
 /** Earth radius in km for haversine distance calculation. */
 export const EARTH_RADIUS_KM = 6371;
 
+/** Whether a partner has the Delivery & Logistics category. */
+export function hasDeliveryLogisticsCategory(partnerProfile: unknown): boolean {
+  if (!partnerProfile || typeof partnerProfile !== 'object' || Array.isArray(partnerProfile)) {
+    return false;
+  }
+
+  const profile = partnerProfile as { categories?: unknown; skills?: unknown };
+  const categories = Array.isArray(profile.categories) ? profile.categories : [];
+  const skillGroups =
+    profile.skills && typeof profile.skills === 'object' && !Array.isArray(profile.skills)
+      ? Object.keys(profile.skills)
+      : [];
+
+  return [...categories, ...skillGroups].some((category) => {
+    const normalized = String(category ?? '')
+      .trim()
+      .toLowerCase()
+      .replace(/&/g, 'and')
+      .replace(/[\s-]+/g, '_');
+    return (
+      normalized === 'delivery_logistics' ||
+      normalized === 'delivery_and_logistics' ||
+      normalized === 'delivery_pickup_services' ||
+      normalized === 'delivery'
+    );
+  });
+}
+
 /**
  * Compute Haversine distance in kilometers between two coordinate pairs (lat/lon).
  */

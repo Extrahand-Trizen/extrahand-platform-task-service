@@ -11,7 +11,12 @@ import { CancellationPassService } from '../services/CancellationPassService';
 import { serializeBookNowLeadExecutionFields } from '../utils/bookNowLeadSerialization';
 import { normalizeQcOrderToTask, findQcOrdersForPartner } from '../utils/qcOrderTaskAdapter';
 import { QcDatabase } from '../config/qcDatabase';
-import { QC_AVAILABLE_ORDERS_MAX_DISTANCE_KM, QC_DEFAULT_DELIVERY_FEE_INR, haversineKm } from '../constants/quickCommerce';
+import {
+  QC_AVAILABLE_ORDERS_MAX_DISTANCE_KM,
+  QC_DEFAULT_DELIVERY_FEE_INR,
+  hasDeliveryLogisticsCategory,
+  haversineKm,
+} from '../constants/quickCommerce';
 import { PaymentClient } from '../services/PaymentClient';
 import { InAppNotificationClient } from '../clients/InAppNotificationClient';
 import { NotificationClient } from '../services/NotificationClient';
@@ -310,6 +315,11 @@ export class PartnerBookNowController {
     } else if (uid) {
       partnerProfile = await Profile.findOne({ uid });
       if (partnerProfile) profileId = partnerProfile._id;
+    }
+
+    if (!partnerProfile || !hasDeliveryLogisticsCategory(partnerProfile.partnerProfile)) {
+      ApiResponse.success(res, [], 'Available Quick Commerce orders retrieved');
+      return;
     }
 
     // Fallback: resolve partner coordinates from profile if not passed in query

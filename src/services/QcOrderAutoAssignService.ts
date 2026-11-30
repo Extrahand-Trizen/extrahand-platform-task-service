@@ -1,7 +1,12 @@
 import mongoose from 'mongoose';
 import logger from '../config/logger';
 import { QcDatabase } from '../config/qcDatabase';
-import { QC_SHOP_PROXIMITY_KM, QC_AVAILABLE_ORDERS_MAX_DISTANCE_KM, EARTH_RADIUS_KM } from '../constants/quickCommerce';
+import {
+  QC_SHOP_PROXIMITY_KM,
+  QC_AVAILABLE_ORDERS_MAX_DISTANCE_KM,
+  EARTH_RADIUS_KM,
+  hasDeliveryLogisticsCategory,
+} from '../constants/quickCommerce';
 import { NotificationClient } from './NotificationClient';
 import { InAppNotificationClient } from '../clients/InAppNotificationClient';
 
@@ -54,7 +59,7 @@ export class QcOrderAutoAssignService {
    * Criteria:
    * 1. Partner profile status = 'approved'
    * 2. Partner activeForQCommerce = true
-   * 3. Partner has 'quick_commerce_delivery' skill/category
+   * 3. Partner has the Delivery & Logistics category
    * 4. Distance from partner location to seller shop <= 2.5 km
    *
    * Selects the nearest partner by distance to seller shop.
@@ -100,12 +105,7 @@ export class QcOrderAutoAssignService {
         const isActiveForQc = pp.activeForQCommerce === true || pp.activeForQCommerceOrders === true;
         if (!isActiveForQc) continue;
 
-        // Check if partner has quick_commerce_delivery skill/category
-        const categories: string[] = Array.isArray(pp.categories) ? pp.categories : [];
-        const hasQcSkill = categories.some(
-          (c) => c === 'quick_commerce_delivery' || c === 'delivery' || c === 'quick_commerce',
-        );
-        if (!hasQcSkill) continue;
+        if (!hasDeliveryLogisticsCategory(pp)) continue;
 
         // Check on-leave status
         if (pp.onLeave === true) continue;
@@ -338,6 +338,8 @@ export class QcOrderAutoAssignService {
         // Check active for quick commerce toggle
         const isActiveForQc = pp.activeForQCommerce === true || pp.activeForQCommerceOrders === true;
         if (!isActiveForQc) continue;
+
+        if (!hasDeliveryLogisticsCategory(pp)) continue;
 
         // Check on-leave status
         if (pp.onLeave === true) continue;
