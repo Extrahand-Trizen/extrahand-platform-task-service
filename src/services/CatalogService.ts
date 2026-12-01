@@ -47,6 +47,7 @@ import {
 import { LocationPricingService, type PricedSku, type ResolvedSkuPrice } from './LocationPricingService';
 import { getSkuOfferPrice } from '../utils/skuPricing';
 import { resolveParentCategory } from '../utils/bookNowClientCatalog';
+import { preferBookNowSkuContent } from '../utils/preferBookNowSkuContent';
 
 function assertObjectId(id: string, label = 'id'): string {
   if (!mongoose.Types.ObjectId.isValid(id)) {
@@ -695,7 +696,12 @@ export class CatalogService {
               normalizeContentIdentity(content.displayName),
             ]
               .filter(Boolean)
-              .forEach((key) => activeContentBySkuSlug.set(key, content));
+              .forEach((key) => {
+                activeContentBySkuSlug.set(
+                  key,
+                  preferBookNowSkuContent(activeContentBySkuSlug.get(key), content),
+                );
+              });
           });
         const activeCategorySkus = categorySkus.filter((sku) => sku.isActive);
         const appPackages = this.buildPackageListItems({
@@ -1544,7 +1550,11 @@ export class CatalogService {
       ].filter(Boolean);
 
       keys.forEach((key) => {
-        contentBySkuKey.set(`${normalizedCategory}::${key}`, content);
+        const contentKey = `${normalizedCategory}::${key}`;
+        contentBySkuKey.set(
+          contentKey,
+          preferBookNowSkuContent(contentBySkuKey.get(contentKey), content),
+        );
       });
     });
     const categorySlugById = new Map(
@@ -1784,7 +1794,12 @@ export class CatalogService {
         normalizeContentIdentity(content.displayName),
       ]
         .filter(Boolean)
-        .forEach((key) => contentBySkuSlug.set(key, content));
+        .forEach((key) => {
+          contentBySkuSlug.set(
+            key,
+            preferBookNowSkuContent(contentBySkuSlug.get(key), content),
+          );
+        });
     });
 
     return {
