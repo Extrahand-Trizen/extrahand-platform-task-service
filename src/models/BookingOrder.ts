@@ -37,6 +37,7 @@ export interface IBookingOrder extends Document {
   customerUid: string;
   customerProfileId: Types.ObjectId;
   status: BookingOrderStatus;
+  checkoutReservationExpiresAt?: Date;
   operationsCreated?: boolean;
   operationsCreatedBy?: string;
   address: IBookingAddress;
@@ -134,6 +135,7 @@ const BookingOrderSchema = new Schema<IBookingOrder>(
       default: 'awaiting_payment',
       index: true,
     },
+    checkoutReservationExpiresAt: { type: Date, index: true },
     operationsCreated: { type: Boolean, default: false, index: true },
     operationsCreatedBy: { type: String, trim: true },
     address: {

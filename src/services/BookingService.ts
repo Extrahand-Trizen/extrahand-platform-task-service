@@ -118,6 +118,7 @@ import {
   isHourlySlotAllowedBySettings,
 } from '../utils/hourlySlotPolicy';
 
+const BOOK_NOW_CHECKOUT_RESERVATION_MS = 5 * 60 * 1000;
 
 export type BookingAddress = {
   label?: string;
@@ -1087,6 +1088,9 @@ export class BookingService {
           .update(JSON.stringify({ ...params, customerProfileId: String(customerProfileId) }))
           .digest('hex')
       : undefined;
+    const existingAttemptOrderPromise = checkoutAttemptId
+      ? BookingOrder.findOne({ customerUid, checkoutAttemptId }).exec()
+      : Promise.resolve(null);
 
     const preferredPartnerUid = String(params.preferredPartnerUid || '').trim() || undefined;
 
@@ -1446,6 +1450,7 @@ export class BookingService {
         )
       : Promise.resolve();
     const slotAvailabilityPromise = (async () => {
+      const existingAttemptOrder = await existingAttemptOrderPromise;
       if (skipSlotChecks) return;
 
       if (isHourlyOrder) {
@@ -1479,6 +1484,8 @@ export class BookingService {
                 scheduledTimeStart: line.schedule.scheduledTimeStart,
                 durationMinutes: line.schedule.durationMinutes,
                 availabilityMode: 'hourly',
+                reserveCheckoutSlot: true,
+                excludeOrderId: existingAttemptOrder?.orderId,
                 area: resolveHourlyBookingAreaForCapacity(address),
                 lat: Array.isArray(address.coordinates) ? address.coordinates[1] : undefined,
                 lng: Array.isArray(address.coordinates) ? address.coordinates[0] : undefined,
@@ -1514,6 +1521,8 @@ export class BookingService {
               timeSlot: slotCheck.timeSlot,
               durationMinutes: slotCheck.durationMinutes,
               availabilityMode: 'standard',
+              reserveCheckoutSlot: true,
+              excludeOrderId: existingAttemptOrder?.orderId,
               area: resolveBookingAreaForCapacity(address),
               lat: Array.isArray(address.coordinates) ? address.coordinates[1] : undefined,
               lng: Array.isArray(address.coordinates) ? address.coordinates[0] : undefined,
@@ -1562,10 +1571,6 @@ export class BookingService {
 
           return pricingResult.totals;
         })();
-    const existingAttemptOrderPromise = checkoutAttemptId
-      ? BookingOrder.findOne({ customerUid, checkoutAttemptId }).exec()
-      : Promise.resolve(null);
-
     await Promise.all([
       locationAvailabilityPromise,
       slotAvailabilityPromise,
@@ -1617,6 +1622,13 @@ export class BookingService {
               }
             : {}),
           ...(checkoutAttemptId ? { checkoutAttemptId, checkoutRequestFingerprint } : {}),
+          ...(!params.operationsCreated && !params.capturedPayment
+            ? {
+                checkoutReservationExpiresAt: new Date(
+                  Date.now() + BOOK_NOW_CHECKOUT_RESERVATION_MS,
+                ),
+              }
+            : {}),
           status: 'awaiting_payment',
           address,
           ...(fulfillmentType ? { fulfillmentType } : {}),
@@ -1870,6 +1882,11 @@ export class BookingService {
         }
       }
 
+      if (!params.operationsCreated && !params.capturedPayment && order.status === 'awaiting_payment') {
+        order.checkoutReservationExpiresAt = new Date(
+          Date.now() + BOOK_NOW_CHECKOUT_RESERVATION_MS,
+        );
+      }
       await order.save();
 
       const isFreeBooking = order.total === 0 || (finalPayableRaw != null && finalPayableRaw === 0);

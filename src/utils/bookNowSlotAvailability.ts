@@ -9,7 +9,7 @@ import {
 import { HOURLY_SCHEDULED_END_HOUR, HOURLY_SCHEDULED_START_HOUR } from '../constants/hourlyBooking';
 import { partnerHasHourlyHelperCategory } from './hourlyHelperServiceArea';
 
-/** Only confirmed (paid) bookings block slots — not unpaid checkouts. */
+/** Confirmed bookings and unexpired checkout reservations block slots. */
 const BLOCKING_STATUSES: BookingOrderStatus[] = ['paid', 'assigning', 'assigned'];
 
 /** Each Book Now booking blocks only the exact selected start slot. */
@@ -205,6 +205,7 @@ export async function getOccupiedBookNowSlots(
   city: string,
   blockedDurationMinutes = BOOK_NOW_SLOT_STEP_MINUTES,
   location?: { lat?: number; lng?: number },
+  excludeOrderId?: string,
 ): Promise<BookNowOccupiedSlots> {
   const range = bookingDateRange(date);
   const cityFilter = buildCityFilter(city);
@@ -223,10 +224,23 @@ export async function getOccupiedBookNowSlots(
   );
   const orders = await BookingOrder.find({
     'address.city': cityFilter,
-    status: { $in: BLOCKING_STATUSES },
-    $or: [
-      { scheduledDate: { $gte: range.start, $lte: range.end } },
-      ...(orderIdsWithItems.length ? [{ orderId: { $in: orderIdsWithItems } }] : []),
+    ...(excludeOrderId ? { orderId: { $ne: excludeOrderId } } : {}),
+    $and: [
+      {
+        $or: [
+          { status: { $in: BLOCKING_STATUSES } },
+          {
+            status: 'awaiting_payment',
+            checkoutReservationExpiresAt: { $gt: new Date() },
+          },
+        ],
+      },
+      {
+        $or: [
+          { scheduledDate: { $gte: range.start, $lte: range.end } },
+          ...(orderIdsWithItems.length ? [{ orderId: { $in: orderIdsWithItems } }] : []),
+        ],
+      },
     ],
   })
     .select('orderId scheduledDate scheduledTimeStart timeSlot address.coordinates')
@@ -846,6 +860,8 @@ export async function assertBookNowSlotAvailable(params: {
   preferredHelperGender?: 'any' | 'male' | 'female';
   allowedPartnerUids?: string[];
   requiredPartnerCategory?: string;
+  reserveCheckoutSlot?: boolean;
+  excludeOrderId?: string;
 }): Promise<void> {
   const date = String(params.date || '').trim();
   const city = normalizeCity(params.city);
@@ -890,6 +906,23 @@ export async function assertBookNowSlotAvailable(params: {
     isBookNowSlotWithinLeadTime(slotToCheck, date, new Date(), leadTimeMinutes)
   ) {
     throw new Error('SLOT_TOO_SOON');
+  }
+
+  if (params.reserveCheckoutSlot) {
+    const occupied = await getOccupiedBookNowSlots(
+      date,
+      city,
+      durationMinutes,
+      { lat: params.lat, lng: params.lng },
+      params.excludeOrderId,
+    );
+    if (
+      occupied.occupiedBookingAnchors.some((anchor) =>
+        bookNowSlotWindowsOverlap(anchor, slotToCheck),
+      )
+    ) {
+      throw new Error('SLOT_UNAVAILABLE');
+    }
   }
 
   if (params.availabilityMode !== 'hourly' && !params.requiredPartnerCategory) {
