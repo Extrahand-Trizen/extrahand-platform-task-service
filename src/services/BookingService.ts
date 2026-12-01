@@ -1276,6 +1276,7 @@ export class BookingService {
 
           line.taskDescription = buildBookNowCatalogTaskDescription({
             longDescription: catalogContent.longDescription,
+            shortDescription: catalogContent.shortDescription,
             includes,
             excludes,
             quantity: line.quantity,

@@ -16,7 +16,7 @@ describe('buildBookNowCatalogTaskDescription', () => {
         serviceName: 'Cabinet repair',
         fallbackDescription: 'Client description',
       }),
-      'Quantity: 2 × Cabinet repair\n\nDetailed service description from the catalog.',
+      'Cabinet repair × 2\n\nDetailed service description from the catalog.',
     );
   });
 
@@ -32,6 +32,25 @@ describe('buildBookNowCatalogTaskDescription', () => {
     );
   });
 
+  it('uses database scope when long description duplicates short metadata', () => {
+    assert.equal(
+      buildBookNowCatalogTaskDescription({
+        longDescription: '1.5 hrs • Offer ₹5 from ₹5',
+        shortDescription: '1.5 hrs • Offer ₹5 from ₹5',
+        includes: ['Submeter mounting', 'Basic electrical connection', 'Testing'],
+        excludes: ['New submeter cost', 'Approval fees'],
+        serviceName: 'Submeter Installation',
+      }),
+      "What's included:\n" +
+        '• Submeter mounting\n' +
+        '• Basic electrical connection\n' +
+        '• Testing\n\n' +
+        'Not included:\n' +
+        '• New submeter cost\n' +
+        '• Approval fees',
+    );
+  });
+
   it('uses the client fallback only when the catalog has no description or scope', () => {
     assert.equal(
       buildBookNowCatalogTaskDescription({
@@ -40,9 +59,9 @@ describe('buildBookNowCatalogTaskDescription', () => {
         excludes: [],
         quantity: 2,
         serviceName: 'Cabinet repair',
-        fallbackDescription: 'Quantity: 2 × Cabinet repair\n\nCabinet repair',
+        fallbackDescription: 'Cabinet repair × 2\n\nCabinet repair',
       }),
-      'Quantity: 2 × Cabinet repair\n\nCabinet repair',
+      'Cabinet repair × 2\n\nCabinet repair',
     );
   });
 });
@@ -64,6 +83,27 @@ describe('buildOperationsBookingTaskScope', () => {
         taskDescription: 'A detailed cleaning service.',
         serviceIncludes: ['Kitchen', 'Bathroom'],
         serviceNotIncludes: ['Heavy furniture moving'],
+      },
+    );
+  });
+
+  it('uses the database scope instead of short-description metadata', () => {
+    assert.deepEqual(
+      buildOperationsBookingTaskScope({
+        shortDescription: '30 mins • Offer ₹129 from ₹179',
+        longDescription: '',
+        includes: ['Removal of existing doorbell', 'Installation of replacement doorbell'],
+        excludes: ['New doorbell cost'],
+      }),
+      {
+        taskDescription:
+          "What's included:\n" +
+          '• Removal of existing doorbell\n' +
+          '• Installation of replacement doorbell\n\n' +
+          'Not included:\n' +
+          '• New doorbell cost',
+        serviceIncludes: ['Removal of existing doorbell', 'Installation of replacement doorbell'],
+        serviceNotIncludes: ['New doorbell cost'],
       },
     );
   });

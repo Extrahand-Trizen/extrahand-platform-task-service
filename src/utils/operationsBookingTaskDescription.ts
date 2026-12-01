@@ -13,6 +13,7 @@ export type OperationsBookingTaskScope = {
 
 export type BookNowCatalogDescription = {
   longDescription?: string | null;
+  shortDescription?: string | null;
   includes?: string[] | null;
   excludes?: string[] | null;
   quantity?: number;
@@ -28,6 +29,7 @@ export function buildBookNowCatalogTaskDescription(
   content: BookNowCatalogDescription,
 ): string {
   const longDescription = String(content.longDescription || '').trim();
+  const shortDescription = String(content.shortDescription || '').trim();
   const includes = (content.includes || []).map((item) => item.trim()).filter(Boolean);
   const excludes = (content.excludes || []).map((item) => item.trim()).filter(Boolean);
   const scopeSections: string[] = [];
@@ -39,14 +41,20 @@ export function buildBookNowCatalogTaskDescription(
     scopeSections.push(`Not included:\n${excludes.map((item) => `• ${item}`).join('\n')}`);
   }
 
-  const catalogDescription = longDescription || scopeSections.join('\n\n');
+  const duplicateShortDescription =
+    longDescription &&
+    shortDescription &&
+    longDescription === shortDescription &&
+    scopeSections.length > 0;
+  const catalogDescription =
+    (duplicateShortDescription ? '' : longDescription) || scopeSections.join('\n\n');
   if (!catalogDescription) {
     return String(content.fallbackDescription || '').trim();
   }
 
   const quantity = Math.max(1, Math.floor(Number(content.quantity) || 1));
   const quantityDescription =
-    quantity > 1 ? `Quantity: ${quantity} × ${content.serviceName.trim()}` : '';
+    quantity > 1 ? `${content.serviceName.trim()} × ${quantity}` : '';
   return [quantityDescription, catalogDescription].filter(Boolean).join('\n\n');
 }
 
@@ -55,9 +63,16 @@ export function buildOperationsBookingTaskScope(
 ): OperationsBookingTaskScope | undefined {
   if (!scope) return undefined;
 
-  const description = scope.longDescription?.trim() || scope.shortDescription?.trim();
   const includes = (scope.includes || []).map((item) => item.trim()).filter(Boolean);
   const excludes = (scope.excludes || []).map((item) => item.trim()).filter(Boolean);
+  const description = buildBookNowCatalogTaskDescription({
+    longDescription: scope.longDescription,
+    shortDescription: scope.shortDescription,
+    includes,
+    excludes,
+    serviceName: '',
+    fallbackDescription: scope.shortDescription,
+  });
   if (!description && !includes.length && !excludes.length) return undefined;
 
   return {
