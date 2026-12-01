@@ -1,7 +1,12 @@
 import mongoose from 'mongoose';
 import logger from '../config/logger';
 import { QcDatabase } from '../config/qcDatabase';
-import { QC_SHOP_PROXIMITY_KM, QC_AVAILABLE_ORDERS_MAX_DISTANCE_KM, EARTH_RADIUS_KM } from '../constants/quickCommerce';
+import {
+  QC_SHOP_PROXIMITY_KM,
+  QC_AVAILABLE_ORDERS_MAX_DISTANCE_KM,
+  EARTH_RADIUS_KM,
+  hasDeliveryLogisticsCategory,
+} from '../constants/quickCommerce';
 import { NotificationClient } from './NotificationClient';
 import { InAppNotificationClient } from '../clients/InAppNotificationClient';
 
@@ -26,6 +31,53 @@ interface PartnerCandidate {
   name: string;
   distKm: number | null;
   phone?: string;
+  rating?: number;
+  category?: string;
+}
+
+/**
+ * Filter strictly for Delivery and Logistics partner role and skills
+ */
+export function isDeliveryPartner(p: any): boolean {
+  if (!p) return false;
+  const roles: string[] = Array.isArray(p.roles) ? [...p.roles] : (p.roles ? [p.roles] : []);
+  if (p.role) roles.push(p.role);
+  const isPartner =
+    roles.some((r) => ['tasker', 'helper', 'partner', 'both', 'delivery', 'delivery_partner'].includes(r)) ||
+    p.partnerProfile?.status === 'approved';
+  if (!isPartner) return false;
+
+  // 1. Role contains delivery or logistics
+  if (roles.some((r) => ['delivery', 'delivery_partner', 'courier', 'logistics'].includes(r))) {
+    return true;
+  }
+
+  // 2. Partner profile categories
+  const pp = p.partnerProfile || {};
+  const ppCategories: string[] = Array.isArray(pp.categories) ? pp.categories : [];
+  if (ppCategories.some((c) => /delivery|quick_commerce|courier|logistic|moving|transport/i.test(c))) {
+    return true;
+  }
+
+  // 3. Primary category or category
+  const primaryCategory = p.skills?.primaryCategory || p.category || '';
+  if (/delivery|courier|logistic|moving|transport/i.test(primaryCategory)) {
+    return true;
+  }
+
+  // 4. Skills list
+  const skillList: any[] = Array.isArray(p.skills) ? p.skills : (p.skills?.list || []);
+  if (
+    skillList.some(
+      (s) =>
+        /delivery|courier|logistic|moving|transport|package/i.test(s.name || '') ||
+        /delivery|courier|logistic|moving|transport/i.test(s.category || '')
+    )
+  ) {
+    return true;
+  }
+
+  return false;
 }
 
 export interface QcOrderShopInfo {
@@ -54,7 +106,7 @@ export class QcOrderAutoAssignService {
    * Criteria:
    * 1. Partner profile status = 'approved'
    * 2. Partner activeForQCommerce = true
-   * 3. Partner has 'quick_commerce_delivery' skill/category
+   * 3. Partner has the Delivery & Logistics category
    * 4. Distance from partner location to seller shop <= 2.5 km
    *
    * Selects the nearest partner by distance to seller shop.
@@ -63,7 +115,12 @@ export class QcOrderAutoAssignService {
     const orderId = order.orderId;
 
     try {
-      if (!order.shopCoordinates || order.shopCoordinates.length !== 2) {
+      let coords = order.shopCoordinates;
+      if (!coords || !Array.isArray(coords) || coords.length !== 2) {
+        coords = (await QcOrderAutoAssignService.resolveShopCoordinates(order.sellerId, order.shopName)) ?? undefined;
+      }
+
+      if (!coords || coords.length !== 2) {
         logger.info('[QcOrderAutoAssign] No shop coordinates available, skipping auto-assign', {
           orderId,
           orderNumber: order.orderNumber,
@@ -71,7 +128,7 @@ export class QcOrderAutoAssignService {
         return { assigned: false, reason: 'No shop coordinates available' };
       }
 
-      const [shopLng, shopLat] = order.shopCoordinates;
+      const [shopLng, shopLat] = coords;
       if (typeof shopLng !== 'number' || typeof shopLat !== 'number' || (shopLng === 0 && shopLat === 0)) {
         logger.info('[QcOrderAutoAssign] Invalid shop coordinates, skipping auto-assign', {
           orderId,
@@ -82,8 +139,14 @@ export class QcOrderAutoAssignService {
 
       const Profile = mongoose.connection.collection('profiles');
       const profiles = await Profile.find({
-        isActive: true,
+        $or: [
+          { 'partnerProfile.categories': { $in: ['delivery_logistics', 'delivery', 'quick_commerce_delivery'] } },
+          { 'partnerProfile.skills.delivery_logistics': { $exists: true } },
+          { roles: { $in: ['delivery', 'delivery_partner'] } },
+          { role: { $in: ['delivery', 'delivery_partner'] } },
+        ],
         'partnerProfile.status': 'approved',
+        'dataPrivacy.accountDeleted': { $ne: true },
       }).toArray();
 
       if (!profiles.length) {
@@ -96,27 +159,31 @@ export class QcOrderAutoAssignService {
       for (const p of profiles) {
         const pp = (p.partnerProfile as any) || {};
 
-        // Check active for quick commerce toggle
-        const isActiveForQc = pp.activeForQCommerce === true || pp.activeForQCommerceOrders === true;
-        if (!isActiveForQc) continue;
-
-        // Check if partner has quick_commerce_delivery skill/category
-        const categories: string[] = Array.isArray(pp.categories) ? pp.categories : [];
-        const hasQcSkill = categories.some(
-          (c) => c === 'quick_commerce_delivery' || c === 'delivery' || c === 'quick_commerce',
-        );
-        if (!hasQcSkill) continue;
+        // Filter strictly for delivery / logistics role and skills
+        if (!isDeliveryPartner(p)) continue;
+        if (!hasDeliveryLogisticsCategory(pp)) continue;
 
         // Check on-leave status
         if (pp.onLeave === true) continue;
 
-        // Resolve partner location (prefer home, fallback to live)
+        // Check active for Q-commerce status
+        const isQcActive =
+          p.activeForQCommerce !== false &&
+          pp.activeForQCommerce !== false &&
+          (p.activeForQCommerce === true || pp.activeForQCommerce === true || pp.activeForQCommerceOrders === true);
+        if (!isQcActive) continue;
+
+        // Resolve partner location (prefer live GPS, fallback to home)
+        const liveLoc = (p.location as { coordinates?: number[] } | undefined)?.coordinates
+          || (p.currentLocation as { coordinates?: number[] } | undefined)?.coordinates
+          || (p.liveLocation as { coordinates?: number[] } | undefined)?.coordinates;
         const homeLoc = (p.homeLocation as { coordinates?: number[] } | undefined)?.coordinates;
-        const liveLoc = (p.location as { coordinates?: number[] } | undefined)?.coordinates;
         const partnerCoords =
-          Array.isArray(homeLoc) && homeLoc.length === 2 ? homeLoc :
-          Array.isArray(liveLoc) && liveLoc.length === 2 ? liveLoc :
-          null;
+          Array.isArray(liveLoc) && liveLoc.length === 2 && (liveLoc[0] !== 0 || liveLoc[1] !== 0)
+            ? liveLoc
+            : Array.isArray(homeLoc) && homeLoc.length === 2 && (homeLoc[0] !== 0 || homeLoc[1] !== 0)
+            ? homeLoc
+            : null;
 
         if (!partnerCoords) continue;
 
@@ -320,8 +387,14 @@ export class QcOrderAutoAssignService {
 
       const Profile = mongoose.connection.collection('profiles');
       const profiles = await Profile.find({
-        isActive: true,
+        $or: [
+          { 'partnerProfile.categories': { $in: ['delivery_logistics', 'delivery', 'quick_commerce_delivery'] } },
+          { 'partnerProfile.skills.delivery_logistics': { $exists: true } },
+          { roles: { $in: ['delivery', 'delivery_partner'] } },
+          { role: { $in: ['delivery', 'delivery_partner'] } },
+        ],
         'partnerProfile.status': 'approved',
+        'dataPrivacy.accountDeleted': { $ne: true },
       }).toArray();
 
       if (!profiles.length) {
@@ -335,20 +408,29 @@ export class QcOrderAutoAssignService {
       for (const p of profiles) {
         const pp = (p.partnerProfile as any) || {};
 
-        // Check active for quick commerce toggle
-        const isActiveForQc = pp.activeForQCommerce === true || pp.activeForQCommerceOrders === true;
-        if (!isActiveForQc) continue;
+        // Filter strictly for delivery / logistics role and skills
+        if (!isDeliveryPartner(p)) continue;
+        if (!hasDeliveryLogisticsCategory(pp)) continue;
 
         // Check on-leave status
         if (pp.onLeave === true) continue;
 
-        // Resolve partner location (prefer live, fallback to home)
+        // Check active for Q-commerce status
+        const isQcActive =
+          p.activeForQCommerce !== false &&
+          pp.activeForQCommerce !== false &&
+          (p.activeForQCommerce === true || pp.activeForQCommerce === true || pp.activeForQCommerceOrders === true);
+        if (!isQcActive) continue;
+
+        // Resolve partner location (prefer live GPS, fallback to home)
+        const liveLoc = (p.location as { coordinates?: number[] } | undefined)?.coordinates
+          || (p.currentLocation as { coordinates?: number[] } | undefined)?.coordinates
+          || (p.liveLocation as { coordinates?: number[] } | undefined)?.coordinates;
         const homeLoc = (p.homeLocation as { coordinates?: number[] } | undefined)?.coordinates;
-        const liveLoc = (p.location as { coordinates?: number[] } | undefined)?.coordinates;
         const partnerCoords =
-          Array.isArray(liveLoc) && liveLoc.length === 2 && liveLoc[0] && liveLoc[1]
+          Array.isArray(liveLoc) && liveLoc.length === 2 && (liveLoc[0] !== 0 || liveLoc[1] !== 0)
             ? liveLoc
-            : Array.isArray(homeLoc) && homeLoc.length === 2 && homeLoc[0] && homeLoc[1]
+            : Array.isArray(homeLoc) && homeLoc.length === 2 && (homeLoc[0] !== 0 || homeLoc[1] !== 0)
             ? homeLoc
             : null;
 
@@ -359,18 +441,29 @@ export class QcOrderAutoAssignService {
           continue;
         }
 
-        // Calculate distance from partner to seller shop
-        const distKm = haversineKm(shopLat, shopLng, partnerLat, partnerLng);
+        const calculatedDist = haversineKm(shopLat, shopLng, partnerLat, partnerLng);
+        if (calculatedDist > maxDistanceKm) continue;
+        const distKm = Number(calculatedDist.toFixed(1));
 
-        // Strictly filter to nearby partners (<= 3 km) to whom the order is showing
-        if (distKm > maxDistanceKm) continue;
+        const partnerName = (p.name || p.fullName || `${p.first_name || ''} ${p.last_name || ''}`.trim() || 'Delivery Partner') as string;
+        const partnerPhone = (p.phone || p.phone_number || p.phoneNumber || p.mobile) as string | undefined;
+
+        const dynamicRating =
+          typeof p.rating === 'number' && p.rating > 0
+            ? Number(p.rating.toFixed(1))
+            : typeof pp.rating === 'number' && pp.rating > 0
+            ? Number(pp.rating.toFixed(1))
+            : typeof p.averageRating === 'number' && p.averageRating > 0
+            ? Number(p.averageRating.toFixed(1))
+            : undefined;
 
         candidates.push({
-          uid: String(p.uid),
+          uid: String(p.uid || p._id),
           profileId: String(p._id),
-          name: (p.name || p.fullName || 'Partner') as string,
-          distKm: Number(distKm.toFixed(1)),
-          phone: p.phone as string | undefined,
+          name: partnerName,
+          distKm,
+          phone: partnerPhone,
+          rating: dynamicRating,
         });
       }
 
@@ -442,6 +535,40 @@ export class QcOrderAutoAssignService {
         });
       } catch (inAppErr: any) {
         logger.warn('[QcOrderNotify] Failed to create in-app notification batch:', inAppErr?.message);
+      }
+
+      // 3. Persist the notified candidate log onto the CustomerOrder document in QC database
+      try {
+        const conn = await QcDatabase.getQcConnection();
+        const CustomerOrder = conn.collection('customerorders');
+        const now = new Date();
+        await CustomerOrder.updateOne(
+          {
+            $or: [
+              ...(mongoose.Types.ObjectId.isValid(orderId) ? [{ _id: new mongoose.Types.ObjectId(orderId) }] : []),
+              { orderNumber: order.orderNumber },
+            ],
+          },
+          {
+            $set: {
+              dispatchNotifiedAt: now,
+              notifiedPartnerCount: candidates.length,
+              notifiedCandidates: candidates.map((c) => ({
+                partnerId: c.profileId,
+                partnerUid: c.uid,
+                name: c.name,
+                phone: c.phone || null,
+                distKm: c.distKm,
+                rating: c.rating,
+                pushStatus: 'sent',
+                responseStatus: 'pending',
+                notifiedAt: now,
+              })),
+            },
+          },
+        );
+      } catch (dbErr: any) {
+        logger.warn('[QcOrderNotify] Failed to persist notified candidates to customerorders:', dbErr?.message);
       }
 
       return { success: true, notifiedCount: candidates.length, candidateUids };
