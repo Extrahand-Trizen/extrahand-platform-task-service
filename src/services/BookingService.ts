@@ -39,6 +39,7 @@ import {
   type ResolvedBookNowLineSchedule,
 } from '../utils/bookNowScheduleResolution';
 import { applyTaskAreaToLocation } from '../utils/resolveTaskArea';
+import { formatPaymentCancellationError } from '../utils/paymentCancellationError';
 import { schedulePostCreateNotifications } from './taskPostCreateNotifications';
 import { BookNowAutoAssignService } from './BookNowAutoAssignService';
 import { HourlyHelperAvailabilityService } from './HourlyHelperAvailabilityService';
@@ -4460,7 +4461,9 @@ export class BookingService {
           partnerAssigned,
         });
         if (!refundResult.success) {
-          throw new BadRequestError(refundResult.error || 'Refund failed for this service');
+          throw new BadRequestError(
+            formatPaymentCancellationError(refundResult.error, 'Refund failed for this service'),
+          );
         }
         paymentCancellationResult = refundResult;
       } else {
@@ -4480,7 +4483,9 @@ export class BookingService {
           partnerAssigned,
         });
         if (!refundResult.success) {
-          throw new BadRequestError(refundResult.error || 'Refund failed for this service');
+          throw new BadRequestError(
+            formatPaymentCancellationError(refundResult.error, 'Refund failed for this service'),
+          );
         }
         paymentCancellationResult = refundResult;
       }
@@ -4592,7 +4597,9 @@ export class BookingService {
           partnerAssigned,
         });
         if (!refundResult.success) {
-          throw new BadRequestError(refundResult.error || 'Refund failed for this booking');
+          throw new BadRequestError(
+            formatPaymentCancellationError(refundResult.error, 'Refund failed for this booking'),
+          );
         }
         paymentCancellationResult = refundResult;
         refundInitiated = true;

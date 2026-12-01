@@ -75,6 +75,7 @@ import {
   RECURRING_META_TAG_PREFIX,
 } from '../utils/recurringVisitMeta';
 import { resolveTaskStartForCancellationPolicy } from './cancellation/cancellationContext';
+import { formatPaymentCancellationError } from '../utils/paymentCancellationError';
 import { HourlyHelperLocationAvailabilityService } from './HourlyHelperLocationAvailabilityService';
 import {
   isHourlyHelperTask,
@@ -3429,16 +3430,11 @@ export class TaskService {
           error: payResult.error,
         });
         if (!payResult.success) {
-          const paymentError =
-            payResult.error ||
-            'Payment could not be cancelled or refunded. Please try again or contact support.';
-          const userFacingPaymentError = /refunds cannot be created on your account/i.test(
-            paymentError,
-          )
-            ? 'Cancellation could not be completed because the payment provider cannot issue refunds for this booking right now. Your task and payment remain unchanged. Please contact ExtraHand support.'
-            : paymentError;
           throw new BadRequestError(
-            userFacingPaymentError
+            formatPaymentCancellationError(
+              payResult.error,
+              'Payment could not be cancelled or refunded. Please try again or contact support.',
+            ),
           );
         }
       }
