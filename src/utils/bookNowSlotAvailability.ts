@@ -861,7 +861,6 @@ export async function assertBookNowSlotAvailable(params: {
   allowedPartnerUids?: string[];
   requiredPartnerCategory?: string;
   reserveCheckoutSlot?: boolean;
-  excludeOrderId?: string;
 }): Promise<void> {
   const date = String(params.date || '').trim();
   const city = normalizeCity(params.city);
