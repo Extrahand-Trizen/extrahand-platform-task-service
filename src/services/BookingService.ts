@@ -41,6 +41,7 @@ import {
 import { applyTaskAreaToLocation } from '../utils/resolveTaskArea';
 import { formatPaymentCancellationError } from '../utils/paymentCancellationError';
 import { isBookNowScopeDescription } from '../utils/isBookNowScopeDescription';
+import { buildBookNowCatalogTaskDescription } from '../utils/operationsBookingTaskDescription';
 import { schedulePostCreateNotifications } from './taskPostCreateNotifications';
 import { BookNowAutoAssignService } from './BookNowAutoAssignService';
 import { HourlyHelperAvailabilityService } from './HourlyHelperAvailabilityService';
@@ -580,17 +581,6 @@ function resolveConsultationProjectPaymentTotals(quotation: InstanceType<typeof 
 
 function pendingBookNowTaskId(orderId: string): string {
   return `booknow-pending-${orderId}`;
-}
-
-function formatBookNowScopeDescription(includes: string[], excludes: string[]): string {
-  const sections: string[] = [];
-  if (includes.length > 0) {
-    sections.push(`What's included:\n${includes.map((item) => `• ${item}`).join('\n')}`);
-  }
-  if (excludes.length > 0) {
-    sections.push(`Not included:\n${excludes.map((item) => `• ${item}`).join('\n')}`);
-  }
-  return sections.join('\n\n');
 }
 
 function serializePendingLine(line: ResolvedLine): PendingBookingLine {
@@ -1279,11 +1269,19 @@ export class BookingService {
 
           const includes = (catalogContent.includes || []).map((item) => item.trim()).filter(Boolean);
           const excludes = (catalogContent.excludes || []).map((item) => item.trim()).filter(Boolean);
-          if (includes.length === 0 && excludes.length === 0) return;
+          if (includes.length > 0 || excludes.length > 0) {
+            line.serviceIncludes = includes;
+            line.serviceNotIncludes = excludes;
+          }
 
-          line.serviceIncludes = includes;
-          line.serviceNotIncludes = excludes;
-          line.taskDescription = formatBookNowScopeDescription(includes, excludes);
+          line.taskDescription = buildBookNowCatalogTaskDescription({
+            longDescription: catalogContent.longDescription,
+            includes,
+            excludes,
+            quantity: line.quantity,
+            serviceName: line.title,
+            fallbackDescription: line.taskDescription,
+          });
         }),
       );
     }
@@ -2728,6 +2726,7 @@ export class BookingService {
                 : {}),
               bookingOrderId: order.orderId,
               ...(item?._id ? { bookingItemId: String(item._id) } : {}),
+              bookingQuantity: Math.max(1, Math.floor(line.quantity || 1)),
               assignmentStatus: 'pending' as const,
               ...(order.preferredHelperGender
                 ? { preferredHelperGender: order.preferredHelperGender }

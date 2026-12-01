@@ -454,6 +454,7 @@ export interface ITask extends Document {
   isTeamPosted?: boolean;
   bookingOrderId?: string;
   bookingItemId?: string;
+  bookingQuantity?: number;
   assignmentStatus?: 'pending' | 'assigned' | 'failed';
   assignmentOffer?: {
     stage: 'preferred' | 'area_rule' | 'all' | 'closed';
@@ -1174,6 +1175,7 @@ const TaskSchema = new Schema<ITask>(
     isTeamPosted: { type: Boolean, default: undefined, index: true },
     bookingOrderId: { type: String, index: true },
     bookingItemId: String,
+    bookingQuantity: { type: Number, min: 1 },
     preferredHelperGender: {
       type: String,
       enum: ['any', 'male', 'female'],

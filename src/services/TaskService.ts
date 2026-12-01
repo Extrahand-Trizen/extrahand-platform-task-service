@@ -1180,7 +1180,7 @@ export class TaskService {
     if (status) query.status = status;
 
     const tasks = await Task.find(query)
-      .select(MY_TASKS_LIST_SELECT)
+      .select(`${MY_TASKS_LIST_SELECT} bookingQuantity`)
       .sort({ createdAt: -1 })
       .skip(skip)
       .limit(effectiveLimit)
