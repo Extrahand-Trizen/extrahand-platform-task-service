@@ -40,6 +40,7 @@ import {
 } from '../utils/bookNowScheduleResolution';
 import { applyTaskAreaToLocation } from '../utils/resolveTaskArea';
 import { formatPaymentCancellationError } from '../utils/paymentCancellationError';
+import { isBookNowScopeDescription } from '../utils/isBookNowScopeDescription';
 import { schedulePostCreateNotifications } from './taskPostCreateNotifications';
 import { BookNowAutoAssignService } from './BookNowAutoAssignService';
 import { HourlyHelperAvailabilityService } from './HourlyHelperAvailabilityService';
@@ -2649,12 +2650,14 @@ export class BookingService {
           continue;
         }
       }
-      const description = [
-        line.taskDescription?.trim(),
-        order.bookingNotes?.trim() && order.bookingNotes.trim() !== line.taskDescription?.trim()
-          ? `Customer notes:\n${order.bookingNotes.trim()}`
-          : null,
-      ]
+      const bookingNotes = order.bookingNotes?.trim();
+      const customerNotes =
+        bookingNotes &&
+        bookingNotes !== line.taskDescription?.trim() &&
+        !isBookNowScopeDescription(bookingNotes)
+          ? `Customer notes:\n${bookingNotes}`
+          : null;
+      const description = [line.taskDescription?.trim(), customerNotes]
         .filter(Boolean)
         .join('\n\n') ||
         `Book Now: ${line.title}. Address: ${address.line1}, ${address.city}${address.pinCode ? ` ${address.pinCode}` : ''}.`;
