@@ -10,7 +10,12 @@ import { HOURLY_SCHEDULED_END_HOUR, HOURLY_SCHEDULED_START_HOUR } from '../const
 import { partnerHasHourlyHelperCategory } from './hourlyHelperServiceArea';
 
 /** Confirmed bookings and unexpired checkout reservations block slots. */
-const BLOCKING_STATUSES: BookingOrderStatus[] = ['paid', 'assigning', 'assigned'];
+const BLOCKING_STATUSES: BookingOrderStatus[] = [
+  'payment_processing',
+  'paid',
+  'assigning',
+  'assigned',
+];
 
 /** Each Book Now booking blocks only the exact selected start slot. */
 export const BOOK_NOW_SLOTS_BLOCKED_PER_BOOKING = 1;

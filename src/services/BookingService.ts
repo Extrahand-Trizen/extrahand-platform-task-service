@@ -581,6 +581,17 @@ function pendingBookNowTaskId(orderId: string): string {
   return `booknow-pending-${orderId}`;
 }
 
+function formatBookNowScopeDescription(includes: string[], excludes: string[]): string {
+  const sections: string[] = [];
+  if (includes.length > 0) {
+    sections.push(`What's included:\n${includes.map((item) => `• ${item}`).join('\n')}`);
+  }
+  if (excludes.length > 0) {
+    sections.push(`Not included:\n${excludes.map((item) => `• ${item}`).join('\n')}`);
+  }
+  return sections.join('\n\n');
+}
+
 function serializePendingLine(line: ResolvedLine): PendingBookingLine {
   const schedule = scheduleFieldsFromResolved(line.schedule);
   return {
@@ -1241,6 +1252,39 @@ export class BookingService {
         line.serviceIncludes = sourceLine.serviceIncludes?.map((item) => item.trim()).filter(Boolean);
         line.serviceNotIncludes = sourceLine.serviceNotIncludes?.map((item) => item.trim()).filter(Boolean);
       });
+    } else {
+      await Promise.all(
+        resolvedLines.map(async (line) => {
+          if (
+            !line.categorySlug ||
+            line.categorySlug.toLowerCase() === 'daily-labour' ||
+            line.categorySlug.toLowerCase() === HOURLY_HELPER_CATEGORY_SLUG ||
+            isConsultationOrProjectLine(line)
+          ) {
+            return;
+          }
+
+          let catalogContent;
+          try {
+            catalogContent = await CatalogService.getSkuContent(
+              line.packageSlug,
+              line.categorySlug,
+              customerUid,
+            );
+          } catch (error) {
+            if (error instanceof NotFoundError) return;
+            throw error;
+          }
+
+          const includes = (catalogContent.includes || []).map((item) => item.trim()).filter(Boolean);
+          const excludes = (catalogContent.excludes || []).map((item) => item.trim()).filter(Boolean);
+          if (includes.length === 0 && excludes.length === 0) return;
+
+          line.serviceIncludes = includes;
+          line.serviceNotIncludes = excludes;
+          line.taskDescription = formatBookNowScopeDescription(includes, excludes);
+        }),
+      );
     }
 
     assertHourlySingleVisitCheckout({
