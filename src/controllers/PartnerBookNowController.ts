@@ -28,6 +28,9 @@ import {
 import { isDeliveryPartner } from '../services/QcOrderAutoAssignService';
 import { undispatchedBookNowOfferFilter } from '../utils/bookNowOfferState';
 import { partnerOfferTaskMongoFilter } from '../utils/partnerOfferTasks';
+import { hasPartnerJourneyStarted } from '../utils/partnerCancellationPolicy';
+import { emitTaskStatusChanged } from '../socket/socketHandlers';
+import { invalidatePartnerLocationSubject } from '../services/PartnerLocationService';
 
 const requesterProfileKey = (id: unknown): string =>
   id instanceof mongoose.Types.ObjectId
@@ -1222,6 +1225,12 @@ export class PartnerBookNowController {
         status: 'assigned',
       }).lean();
 
+      if (task && hasPartnerJourneyStarted(task)) {
+        throw new BadRequestError(
+          'You can cancel only before starting the journey. Please contact support for help with a task already in progress.',
+        );
+      }
+
       if (!task) {
         // Fallback: check quick commerce customerorders collection
         const CustomerOrders = mongoose.connection.collection('customerorders');
@@ -1240,6 +1249,11 @@ export class PartnerBookNowController {
 
         if (!qcOrder) {
           throw new BadRequestError('Task can only be cancelled before the journey is started');
+        }
+        if (hasPartnerJourneyStarted(qcOrder)) {
+          throw new BadRequestError(
+            'You can cancel only before starting the journey. Please contact support for help with a task already in progress.',
+          );
         }
 
         try {
@@ -1268,6 +1282,8 @@ export class PartnerBookNowController {
               confirmed: false,
               partnerAcceptedAt: null,
               assignedAt: null,
+              executionPhase: 'assigned',
+              executionPhaseUpdatedAt: new Date(),
               cancelledAt: new Date(),
               cancelledById: partnerOid,
               cancellationReason: cancellationReason || null,
@@ -1291,10 +1307,30 @@ export class PartnerBookNowController {
                 cancellationReason: cancellationReason || null,
               },
             } as any,
+            $unset: {
+              onTheWayAt: '',
+              arrivedAt: '',
+              journeyStarted: '',
+              startOtp: '',
+            },
           },
         );
 
         console.log(`[PartnerBookNow] updateLeadStatus: QC task=${id} uid=${uid} CANCELLED → returned to pool`);
+        const reopenedQcOrder = await CustomerOrders.findOne({ _id: qcOrder._id });
+        if (reopenedQcOrder) {
+          invalidatePartnerLocationSubject(String(qcOrder._id));
+          emitTaskStatusChanged(String(qcOrder._id), {
+            ...normalizeQcOrderToTask(reopenedQcOrder),
+            action: 'partner_cancelled',
+            executionPhase: 'assigned',
+            onTheWayAt: null,
+            arrivedAt: null,
+            journeyStarted: null,
+            startOtp: null,
+          });
+        }
+
         ApiResponse.success(
           res,
           { id: String(qcOrder._id), status: 'open', cancelled: true },
@@ -1328,8 +1364,14 @@ export class PartnerBookNowController {
             partnerUid: null,
             assigneeId: null,
             assigneeUid: null,
+            assignedTo: null,
+            assignedHelperName: null,
+            assignedToName: null,
+            assigneeName: null,
             partnerAcceptedAt: null,
             assignedAt: null,
+            executionPhase: 'assigned',
+            executionPhaseUpdatedAt: new Date(),
             cancelledAt: new Date(),
             cancelledById: partnerOid,
             cancellationReason: cancellationReason || null,
@@ -1353,6 +1395,12 @@ export class PartnerBookNowController {
               cancellationReason: cancellationReason || null,
             },
           },
+          $unset: {
+            onTheWayAt: '',
+            arrivedAt: '',
+            journeyStarted: '',
+            startOtp: '',
+          },
         },
         { new: true },
       );
@@ -1360,6 +1408,16 @@ export class PartnerBookNowController {
       if (!reopened) {
         throw new NotFoundError('Task not found or you are not the assigned partner');
       }
+      invalidatePartnerLocationSubject(String(reopened._id));
+      emitTaskStatusChanged(String(reopened._id), {
+        ...reopened.toObject(),
+        action: 'partner_cancelled',
+        executionPhase: 'assigned',
+        onTheWayAt: null,
+        arrivedAt: null,
+        journeyStarted: null,
+        startOtp: null,
+      });
 
       // Notify the customer that their assigned partner cancelled.
       try {

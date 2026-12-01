@@ -570,6 +570,76 @@ function emitTaskExecutionProgress(
   });
 }
 
+function notifyCustomerOfHelperArrival(
+  task: {
+    requesterId?: unknown;
+    requesterUid?: unknown;
+    title?: unknown;
+  },
+  taskId: string,
+  performerUid: string,
+): void {
+  setImmediate(async () => {
+    try {
+      let requesterUid = String(task.requesterUid || '').trim();
+      const requesterProfileId = String(task.requesterId || '').trim();
+      if (requesterProfileId && mongoose.Types.ObjectId.isValid(requesterProfileId)) {
+        const requester = await mongoose.connection.collection('profiles').findOne(
+          { _id: new mongoose.Types.ObjectId(requesterProfileId) },
+          { projection: { uid: 1 } },
+        );
+        if (requester?.uid) requesterUid = String(requester.uid);
+      }
+
+      if (!requesterUid) {
+        logger.warn('[TaskService] Arrival notification skipped: requester UID is unavailable', {
+          taskId,
+        });
+        return;
+      }
+
+      const taskTitle = String(task.title || 'your work');
+      const title = 'Your professional has arrived';
+      const body = `Your professional has arrived for "${taskTitle}". Please share the start OTP to begin.`;
+      const data = {
+        taskId,
+        taskTitle,
+        status: 'assigned',
+        executionPhase: 'arrived',
+        action: 'arrived',
+        eventKey: 'TASK_UPDATED',
+        recipientRole: 'customer',
+      };
+
+      await Promise.all([
+        NotificationClient.send({
+          eventKey: 'TASK_UPDATED',
+          category: 'taskUpdates',
+          actorId: performerUid,
+          recipients: [requesterUid],
+          entity: { type: 'task', id: taskId },
+          title,
+          body,
+          data,
+        }),
+        InAppNotificationClient.send({
+          userId: requesterUid,
+          title,
+          body,
+          type: 'info',
+          category: 'taskUpdates',
+          data,
+        }),
+      ]);
+    } catch (error) {
+      logger.error('[TaskService] Failed to notify customer of helper arrival', {
+        taskId,
+        error,
+      });
+    }
+  });
+}
+
 export class TaskService {
   /**
    * Get all tasks with optional filtering
@@ -3359,9 +3429,16 @@ export class TaskService {
           error: payResult.error,
         });
         if (!payResult.success) {
-          throw new BadRequestError(
+          const paymentError =
             payResult.error ||
-              "Payment could not be cancelled or refunded. Please try again or contact support."
+            'Payment could not be cancelled or refunded. Please try again or contact support.';
+          const userFacingPaymentError = /refunds cannot be created on your account/i.test(
+            paymentError,
+          )
+            ? 'Cancellation could not be completed because the payment provider cannot issue refunds for this booking right now. Your task and payment remain unchanged. Please contact ExtraHand support.'
+            : paymentError;
+          throw new BadRequestError(
+            userFacingPaymentError
           );
         }
       }
@@ -4935,7 +5012,7 @@ export class TaskService {
   static async markExecutionArrived(
     taskId: string,
     performerProfileId: mongoose.Types.ObjectId,
-    _performerUid: string
+    performerUid: string
   ): Promise<ITask> {
     const task = await Task.findById(taskId);
     if (!task) {
@@ -4950,6 +5027,9 @@ export class TaskService {
           throw new ForbiddenError("Only assigned performer can mark arrival");
         }
 
+        const wasAlreadyArrived =
+          String(qcOrder.executionPhase || '').toLowerCase() === 'arrived' ||
+          Boolean(qcOrder.arrivedAt);
         const now = new Date();
         await updateQcOrderById(qcOrder._id, {
           executionPhase: "arrived",
@@ -4959,6 +5039,13 @@ export class TaskService {
         const updated = await findQcOrderById(qcOrder._id);
         const updatedTask = normalizeQcOrderToTask(updated) as unknown as ITask;
         emitTaskExecutionProgress(String(qcOrder._id), updatedTask);
+        if (!wasAlreadyArrived) {
+          notifyCustomerOfHelperArrival(
+            updatedTask as unknown as { requesterId?: unknown; requesterUid?: unknown; title?: unknown },
+            String(qcOrder._id),
+            performerUid,
+          );
+        }
         return updatedTask;
       }
       throw new NotFoundError("Task not found");
@@ -4996,6 +5083,11 @@ export class TaskService {
       TaskService.invalidateTaskCache(taskId);
     }
     emitTaskExecutionProgress(effectiveTaskId, updated);
+    notifyCustomerOfHelperArrival(
+      updated as unknown as { requesterId?: unknown; requesterUid?: unknown; title?: unknown },
+      effectiveTaskId,
+      performerUid,
+    );
     return updated as unknown as ITask;
   }
 
