@@ -1,7 +1,7 @@
 import crypto from 'crypto';
 import mongoose from 'mongoose';
 import Task, { type ITask } from '../models/Task';
-import BookingOrder from '../models/BookingOrder';
+import BookingOrder, { type BookingRefundFollowUpStatus } from '../models/BookingOrder';
 import { buildOriginalScheduleFields, buildRescheduleHistoryEntry } from '../models/rescheduleHistory';
 import BookingItem from '../models/BookingItem';
 import ServiceQuotation from '../models/ServiceQuotation';
@@ -111,6 +111,7 @@ import { locationAdjustedUnitPrice } from '../utils/skuPricing';
 import { NOTIFICATION_EVENT_KEYS } from '../constants/notifications';
 import { NotificationClient } from './NotificationClient';
 import { InAppNotificationClient } from '../clients/InAppNotificationClient';
+import { MainAdminNotificationClient } from '../clients/MainAdminNotificationClient';
 import {
   isRescheduleSlotTimeAllowed,
   resolveRescheduleEndTime,
@@ -121,6 +122,16 @@ import {
 } from '../utils/hourlySlotPolicy';
 
 const BOOK_NOW_CHECKOUT_RESERVATION_MS = 5 * 60 * 1000;
+
+function extractCancellationRefundAmount(result: unknown): string | undefined {
+  if (!result || typeof result !== 'object') return undefined;
+  const refund = (result as { refund?: unknown }).refund;
+  if (!refund || typeof refund !== 'object') return undefined;
+  const amount = (refund as { amount?: unknown }).amount;
+  return typeof amount === 'string' || typeof amount === 'number'
+    ? String(amount)
+    : undefined;
+}
 
 export type BookingAddress = {
   label?: string;
@@ -4209,6 +4220,11 @@ export class BookingService {
 
     const cancelReason =
       reason || evaluation.reason || 'Multi-day project cancelled by customer';
+    let paymentCancellationResult: unknown = null;
+    let refundFollowUpStatus: BookingRefundFollowUpStatus = order.paidAt
+      ? 'initiated'
+      : 'not_required';
+    let refundFollowUpError: string | undefined;
 
     if (order.paidAt) {
       const payResult = await PaymentClient.cancelHourlyWithSettlement({
@@ -4224,11 +4240,18 @@ export class BookingService {
           : null,
         settlement: evaluation.settlement,
       });
+      paymentCancellationResult = payResult;
       if (!payResult.success) {
-        throw new BadRequestError(
-          payResult.error || 'Failed to settle project cancellation payment',
-          'PROJECT_SETTLEMENT_FAILED',
+        refundFollowUpStatus = 'pending_admin';
+        refundFollowUpError = formatPaymentCancellationError(
+          payResult.error,
+          'Failed to settle project cancellation payment',
         );
+        logger.error('Project cancellation proceeding with refund pending admin review', {
+          orderId,
+          taskId: String(primaryTask._id),
+          error: refundFollowUpError,
+        });
       }
     }
 
@@ -4266,12 +4289,19 @@ export class BookingService {
       item.status = 'cancelled';
       item.cancelledAt = cancelledAt;
       item.cancellationReason = cancelReason;
+      item.refundFollowUpStatus = refundFollowUpStatus;
+      item.refundFollowUpError = refundFollowUpError;
       await item.save();
     }
 
-    order.status = order.paidAt ? 'refunded' : 'cancelled';
+    order.status =
+      order.paidAt && refundFollowUpStatus !== 'pending_admin'
+        ? 'refunded'
+        : 'cancelled';
     order.cancelledAt = cancelledAt;
     order.cancellationReason = cancelReason;
+    order.refundFollowUpStatus = refundFollowUpStatus;
+    order.refundFollowUpError = refundFollowUpError;
     await order.save();
 
     void BookingService.notifyCustomerOnBookingCancelled({
@@ -4280,6 +4310,18 @@ export class BookingService {
       taskId: primaryTask ? String(primaryTask._id) : undefined,
       taskTitle: primaryTask?.title || 'Project Booking',
       isPaidOrRefund: Boolean(order.paidAt),
+    });
+    await BookingService.notifyOperationsOnBookingCancelled({
+      orderId,
+      taskId: String(primaryTask._id),
+      taskTitle: primaryTask.title || 'Project Booking',
+      customerUid,
+      cancellationReason: cancelReason,
+      refundFollowUpStatus,
+      refundAmount:
+        extractCancellationRefundAmount(paymentCancellationResult) ||
+        (evaluation.settlement.refundAmountPaise / 100).toFixed(2),
+      refundError: refundFollowUpError,
     });
 
     logger.info('Project booking cancelled', {
@@ -4295,6 +4337,7 @@ export class BookingService {
       order,
       items,
       projectCancellation: evaluation,
+      refundPending: refundFollowUpStatus === 'pending_admin',
     };
   }
 
@@ -4311,6 +4354,7 @@ export class BookingService {
     items: Awaited<ReturnType<typeof BookingItem.find>>;
     hourlyCancellation: HourlyCancellationOrchestratorResult;
     settlementPending: boolean;
+    refundPending: boolean;
   }> {
     const hourlyCancellation = await cancelHourlyBooking({
       orderId,
@@ -4337,6 +4381,7 @@ export class BookingService {
         items,
         hourlyCancellation,
         settlementPending: false,
+        refundPending: false,
       };
     }
 
@@ -4349,6 +4394,7 @@ export class BookingService {
         items,
         hourlyCancellation,
         settlementPending: false,
+        refundPending: false,
       };
     }
 
@@ -4384,6 +4430,11 @@ export class BookingService {
 
     const cancelReason =
       reason || result.reason || 'Hourly Helper cancelled by customer';
+    let paymentCancellationResult: unknown = null;
+    let refundFollowUpStatus: BookingRefundFollowUpStatus = order.paidAt
+      ? 'initiated'
+      : 'not_required';
+    let refundFollowUpError: string | undefined;
 
     // Payment first — settlement only, no fee recalculation.
     if (order.paidAt) {
@@ -4398,11 +4449,18 @@ export class BookingService {
         assignedAt: assignedAtIso,
         settlement: result.settlement,
       });
+      paymentCancellationResult = payResult;
       if (!payResult.success) {
-        throw new BadRequestError(
-          payResult.error || 'Failed to settle hourly cancellation payment',
-          'HOURLY_SETTLEMENT_FAILED',
+        refundFollowUpStatus = 'pending_admin';
+        refundFollowUpError = formatPaymentCancellationError(
+          payResult.error,
+          'Failed to settle hourly cancellation payment',
         );
+        logger.error('Hourly cancellation proceeding with refund pending admin review', {
+          orderId,
+          taskId: primaryTask ? String(primaryTask._id) : undefined,
+          error: refundFollowUpError,
+        });
       }
     }
 
@@ -4412,9 +4470,14 @@ export class BookingService {
       evaluatedAt: evaluatedAt.toISOString(),
       cancelledBy: 'CUSTOMER',
     };
-    order.status = order.paidAt ? 'refunded' : 'cancelled';
+    order.status =
+      order.paidAt && refundFollowUpStatus !== 'pending_admin'
+        ? 'refunded'
+        : 'cancelled';
     order.cancelledAt = evaluatedAt;
     order.cancellationReason = cancelReason;
+    order.refundFollowUpStatus = refundFollowUpStatus;
+    order.refundFollowUpError = refundFollowUpError;
 
     for (const task of tasks) {
       if (task.status === 'cancelled') continue;
@@ -4437,6 +4500,8 @@ export class BookingService {
       item.status = 'cancelled';
       item.cancelledAt = evaluatedAt;
       item.cancellationReason = cancelReason;
+      item.refundFollowUpStatus = refundFollowUpStatus;
+      item.refundFollowUpError = refundFollowUpError;
       await item.save();
     }
 
@@ -4449,6 +4514,18 @@ export class BookingService {
       taskTitle: tasks[0]?.title || 'Hourly Helper Booking',
       isPaidOrRefund: Boolean(order.paidAt),
     });
+    await BookingService.notifyOperationsOnBookingCancelled({
+      orderId,
+      taskId: primaryTask ? String(primaryTask._id) : undefined,
+      taskTitle: primaryTask?.title || 'Hourly Helper Booking',
+      customerUid,
+      cancellationReason: cancelReason,
+      refundFollowUpStatus,
+      refundAmount:
+        extractCancellationRefundAmount(paymentCancellationResult) ||
+        (result.settlement.refundAmountPaise / 100).toFixed(2),
+      refundError: refundFollowUpError,
+    });
 
     return {
       order,
@@ -4457,7 +4534,8 @@ export class BookingService {
         ...hourlyCancellation,
         bookingStatus: order.status,
       },
-      settlementPending: false,
+      settlementPending: refundFollowUpStatus === 'pending_admin',
+      refundPending: refundFollowUpStatus === 'pending_admin',
     };
   }
 
@@ -4506,6 +4584,10 @@ export class BookingService {
     const isLastActiveItem = remainingActive.length === 0;
     const isMultiItem = items.length > 1;
     let paymentCancellationResult: unknown = null;
+    let refundFollowUpStatus: BookingRefundFollowUpStatus = order.paidAt
+      ? 'initiated'
+      : 'not_required';
+    let refundFollowUpError: string | undefined;
 
     const taskStartIso = resolveTaskStartForCancellationPolicy({
       scheduledDate: task.scheduledDate,
@@ -4549,11 +4631,19 @@ export class BookingService {
           partnerAssigned,
         });
         if (!refundResult.success) {
-          throw new BadRequestError(
-            formatPaymentCancellationError(refundResult.error, 'Refund failed for this service'),
+          refundFollowUpStatus = 'pending_admin';
+          refundFollowUpError = formatPaymentCancellationError(
+            refundResult.error,
+            'Refund failed for this service',
           );
+          logger.error('Book Now service cancellation proceeding with refund pending admin review', {
+            orderId,
+            taskId: String(task._id),
+            error: refundFollowUpError,
+          });
+        } else {
+          paymentCancellationResult = refundResult;
         }
-        paymentCancellationResult = refundResult;
       } else {
         const refundResult = await PaymentClient.cancelPaymentForTask({
           taskId: String(task._id),
@@ -4571,11 +4661,19 @@ export class BookingService {
           partnerAssigned,
         });
         if (!refundResult.success) {
-          throw new BadRequestError(
-            formatPaymentCancellationError(refundResult.error, 'Refund failed for this service'),
+          refundFollowUpStatus = 'pending_admin';
+          refundFollowUpError = formatPaymentCancellationError(
+            refundResult.error,
+            'Refund failed for this service',
           );
+          logger.error('Book Now service cancellation proceeding with refund pending admin review', {
+            orderId,
+            taskId: String(task._id),
+            error: refundFollowUpError,
+          });
+        } else {
+          paymentCancellationResult = refundResult;
         }
-        paymentCancellationResult = refundResult;
       }
     }
 
@@ -4595,12 +4693,19 @@ export class BookingService {
     item.status = 'cancelled';
     item.cancelledAt = new Date();
     item.cancellationReason = reason || 'Cancelled by customer';
+    item.refundFollowUpStatus = refundFollowUpStatus;
+    item.refundFollowUpError = refundFollowUpError;
     await item.save();
 
     if (isLastActiveItem) {
-      order.status = order.paidAt ? 'refunded' : 'cancelled';
+      order.status =
+        order.paidAt && refundFollowUpStatus !== 'pending_admin'
+          ? 'refunded'
+          : 'cancelled';
       order.cancelledAt = new Date();
       order.cancellationReason = reason;
+      order.refundFollowUpStatus = refundFollowUpStatus;
+      order.refundFollowUpError = refundFollowUpError;
     }
 
     await order.save();
@@ -4612,8 +4717,24 @@ export class BookingService {
       taskTitle: task.title || item.skuSnapshot?.name || 'Booking',
       isPaidOrRefund: Boolean(order.paidAt || (paymentCancellationResult as any)?.success),
     });
+    await BookingService.notifyOperationsOnBookingCancelled({
+      orderId,
+      taskId: String(task._id),
+      taskTitle: task.title || item.skuSnapshot?.name || 'Booking',
+      customerUid,
+      cancellationReason: reason || 'Cancelled by customer',
+      refundFollowUpStatus,
+      refundAmount: extractCancellationRefundAmount(paymentCancellationResult),
+      refundError: refundFollowUpError,
+    });
 
-    return { order, item, remainingItems: remainingActive, paymentCancellationResult };
+    return {
+      order,
+      item,
+      remainingItems: remainingActive,
+      paymentCancellationResult,
+      refundPending: refundFollowUpStatus === 'pending_admin',
+    };
   }
 
   static async cancelBooking(orderId: string, customerUid: string, reason?: string) {
@@ -4634,8 +4755,12 @@ export class BookingService {
 
     const items = await BookingItem.find({ orderId });
     const taskIds = items.map((i) => i.taskId).filter(Boolean);
-    let refundInitiated = false;
+    let refundAttempted = false;
     let paymentCancellationResult: unknown = null;
+    let refundFollowUpStatus: BookingRefundFollowUpStatus = order.paidAt
+      ? 'initiated'
+      : 'not_required';
+    let refundFollowUpError: string | undefined;
 
     for (const taskId of taskIds) {
       const task = await Task.findById(taskId);
@@ -4644,7 +4769,8 @@ export class BookingService {
         throw new BadRequestError('Task already in progress');
       }
 
-      if (order.paidAt && !refundInitiated) {
+      if (order.paidAt && !refundAttempted) {
+        refundAttempted = true;
         const firstItem = items.find((i) => String(i.taskId) === String(task._id)) || items[0];
         const partnerAssigned = isHelperAssignedOnTask(task);
         const assignedAtIso = task.assignedAt
@@ -4685,12 +4811,19 @@ export class BookingService {
           partnerAssigned,
         });
         if (!refundResult.success) {
-          throw new BadRequestError(
-            formatPaymentCancellationError(refundResult.error, 'Refund failed for this booking'),
+          refundFollowUpStatus = 'pending_admin';
+          refundFollowUpError = formatPaymentCancellationError(
+            refundResult.error,
+            'Refund failed for this booking',
           );
+          logger.error('Book Now cancellation proceeding with refund pending admin review', {
+            orderId,
+            taskId: String(task._id),
+            error: refundFollowUpError,
+          });
+        } else {
+          paymentCancellationResult = refundResult;
         }
-        paymentCancellationResult = refundResult;
-        refundInitiated = true;
       }
 
       task.status = 'cancelled';
@@ -4707,9 +4840,30 @@ export class BookingService {
       }
     }
 
-    order.status = order.paidAt ? 'refunded' : 'cancelled';
+    if (order.paidAt && !refundAttempted) {
+      refundFollowUpStatus = 'pending_admin';
+      refundFollowUpError = 'No task was available to process the cancellation refund';
+      logger.error('Paid Book Now cancellation has no task to process its refund', { orderId });
+    }
+
+    for (const item of items) {
+      if (item.status === 'cancelled') continue;
+      item.status = 'cancelled';
+      item.cancelledAt = new Date();
+      item.cancellationReason = reason || 'Cancelled by customer';
+      item.refundFollowUpStatus = refundFollowUpStatus;
+      item.refundFollowUpError = refundFollowUpError;
+      await item.save();
+    }
+
+    order.status =
+      order.paidAt && refundFollowUpStatus !== 'pending_admin'
+        ? 'refunded'
+        : 'cancelled';
     order.cancelledAt = new Date();
     order.cancellationReason = reason;
+    order.refundFollowUpStatus = refundFollowUpStatus;
+    order.refundFollowUpError = refundFollowUpError;
     await order.save();
 
     void BookingService.notifyCustomerOnBookingCancelled({
@@ -4717,10 +4871,60 @@ export class BookingService {
       orderId,
       taskId: taskIds[0] ? String(taskIds[0]) : undefined,
       taskTitle: items[0]?.skuSnapshot?.name || 'Booking',
-      isPaidOrRefund: Boolean(order.paidAt || refundInitiated),
+      isPaidOrRefund: Boolean(order.paidAt || paymentCancellationResult),
     });
 
-    return { order, items, paymentCancellationResult };
+    const primaryTaskId = taskIds[0] ? String(taskIds[0]) : undefined;
+    await BookingService.notifyOperationsOnBookingCancelled({
+      orderId,
+      taskId: primaryTaskId,
+      taskTitle: items[0]?.skuSnapshot?.name || 'Booking',
+      customerUid,
+      cancellationReason: reason || 'Cancelled by customer',
+      refundFollowUpStatus,
+      refundAmount: extractCancellationRefundAmount(paymentCancellationResult),
+      refundError: refundFollowUpError,
+    });
+
+    return {
+      order,
+      items,
+      paymentCancellationResult,
+      refundPending: refundFollowUpStatus === 'pending_admin',
+    };
+  }
+
+  private static async notifyOperationsOnBookingCancelled(params: {
+    orderId: string;
+    taskId?: string;
+    taskTitle: string;
+    customerUid: string;
+    cancellationReason?: string;
+    refundFollowUpStatus: BookingRefundFollowUpStatus;
+    refundAmount?: string;
+    refundError?: string;
+  }): Promise<void> {
+    try {
+      await MainAdminNotificationClient.send({
+        type: 'customer_booking_cancelled',
+        bookingOrderId: params.orderId,
+        taskId: params.taskId,
+        taskTitle: params.taskTitle,
+        customerUid: params.customerUid,
+        cancellationReason: params.cancellationReason,
+        refundFollowUpStatus: params.refundFollowUpStatus,
+        refundAmount: params.refundAmount,
+        refundError: params.refundError,
+        occurredAt: new Date().toISOString(),
+      });
+    } catch (error) {
+      logger.error('Failed to dispatch customer booking cancellation notification to admins', {
+        orderId: params.orderId,
+        taskId: params.taskId,
+        refundFollowUpStatus: params.refundFollowUpStatus,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
   }
 
   private static async notifyCustomerOnBookingCancelled(params: {
