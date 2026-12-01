@@ -1,16 +1,24 @@
 import { Request, Response } from 'express';
 import { BookingService, type BookingAddress } from '../services/BookingService';
+import { CatalogService } from '../services/CatalogService';
 import { HourlyHelperAvailabilityService } from '../services/HourlyHelperAvailabilityService';
 import { AuthenticatedRequest } from '../types';
 import { BadRequestError, ForbiddenError } from '../errors/AppError';
 import mongoose from 'mongoose';
 import { ProfileUtils } from '../utils/ProfileUtils';
+import logger from '../config/logger';
+import {
+  buildOperationsBookingTaskScope,
+  normalizeOperationsScopeSlug,
+} from '../utils/operationsBookingTaskDescription';
 
 function resolveSavedLocationParts(source: any, address: string): { city: string; pinCode: string } {
   const details = source.addressDetails || {};
   const parts = address.split(',').map((part) => part.trim()).filter(Boolean);
   let city = String(details.city || source.city || '').trim();
-  let pinCode = String(details.pinCode || source.pinCode || '').trim();
+  let pinCode = String(
+    details.pinCode || source.pinCode || details.postalCode || source.postalCode || '',
+  ).trim();
 
   if (/^\d{6}$/.test(city)) {
     if (!pinCode) pinCode = city;
@@ -61,7 +69,7 @@ function resolveOperationsAddress(profile: any, addressRef: string): BookingAddr
     [details.doorNo, details.landmark, details.area].filter(Boolean).join(', '),
   ).trim();
   const { city, pinCode } = resolveSavedLocationParts(source, line1);
-  if (!line1 || !city || !pinCode) return null;
+  if (!line1 || !city) return null;
 
   return {
     ...(source.label ? { label: String(source.label) } : {}),
@@ -71,7 +79,7 @@ function resolveOperationsAddress(profile: any, addressRef: string): BookingAddr
     ...(source.state || details.state
       ? { state: String(source.state || details.state) }
       : {}),
-    pinCode,
+    ...(pinCode ? { pinCode } : {}),
     ...(Array.isArray(source.coordinates) && source.coordinates.length === 2
       ? { coordinates: source.coordinates.map(Number) as [number, number] }
       : {}),
@@ -84,8 +92,9 @@ function resolveOneTimeOperationsAddress(source: any): BookingAddress | null {
   const area = String(source.area || '').trim();
   const city = String(source.city || '').trim();
   const state = String(source.state || '').trim();
-  const pinCode = String(source.pinCode || '').trim();
-  if (!line1 || !city || !/^\d{6}$/.test(pinCode)) return null;
+  const rawPinCode = String(source.pinCode || '').trim();
+  const pinCode = /^\d{6}$/.test(rawPinCode) ? rawPinCode : undefined;
+  if (!line1 || !city) return null;
   const longitude = Number(source.coordinates?.[0]);
   const latitude = Number(source.coordinates?.[1]);
   const hasValidCoordinates =
@@ -104,7 +113,7 @@ function resolveOneTimeOperationsAddress(source: any): BookingAddress | null {
     ...(area ? { line2: area, area } : {}),
     city,
     ...(state ? { state } : {}),
-    pinCode,
+    ...(pinCode ? { pinCode } : {}),
     ...(hasValidCoordinates ? { coordinates: [longitude, latitude] as [number, number] } : {}),
   };
 }
@@ -174,7 +183,7 @@ export class BookingController {
     if (!address) {
       throw new BadRequestError(
         newAddress
-          ? 'Enter a complete booking address and a valid six-digit PIN code'
+          ? 'Enter a booking address and city'
           : 'Select a complete saved location for this customer',
       );
     }
@@ -195,12 +204,41 @@ export class BookingController {
         timeSlot,
       };
     });
+    const categorySlugs = [...new Set(bookingItems.map((item) => item.categorySlug))];
+    const scopeGroups = await Promise.all(
+      categorySlugs.map(async (categorySlug) => [
+        normalizeOperationsScopeSlug(categorySlug),
+        await CatalogService.listSkuContent({ categorySlug }),
+      ] as const),
+    );
+    const skuContentByCategory = new Map(scopeGroups);
+    const bookingItemsWithScope = bookingItems.map((item) => {
+      const skuScope = skuContentByCategory
+        .get(normalizeOperationsScopeSlug(item.categorySlug))
+        ?.find(
+          (content) =>
+            normalizeOperationsScopeSlug(content.skuSlug) ===
+            normalizeOperationsScopeSlug(item.skuSlug),
+        );
+      const taskScope = buildOperationsBookingTaskScope(skuScope);
+      if (!skuScope || (!skuScope.includes?.length && !skuScope.excludes?.length)) {
+        logger.warn('Operations booking package scope is missing', {
+          categorySlug: item.categorySlug,
+          skuSlug: item.skuSlug,
+          contentFound: Boolean(skuScope),
+        });
+      }
+      return {
+        ...item,
+        ...(taskScope || {}),
+      };
+    });
 
     const result = await BookingService.createBooking({
       customerUid: String(profile.uid),
       customerProfileId: new mongoose.Types.ObjectId(customerProfileId),
       checkoutAttemptId,
-      items: bookingItems,
+      items: bookingItemsWithScope,
       address,
       operationsCreated: true,
       operationsCreatedBy: String(createdByAdminId || '').trim() || undefined,
@@ -299,7 +337,7 @@ export class BookingController {
     ).trim();
 
     const hasItems = Array.isArray(items) && items.length > 0;
-    if ((!skuSlug && !hasItems) || !address?.line1 || !address?.city || !address?.pinCode) {
+    if ((!skuSlug && !hasItems) || !address?.line1 || !address?.city) {
       throw new BadRequestError('Service item(s) and full address are required');
     }
 

@@ -26,7 +26,7 @@ export interface IBookingAddress {
   line2?: string;
   city: string;
   state?: string;
-  pinCode: string;
+  pinCode?: string;
   coordinates?: [number, number];
 }
 
@@ -142,7 +142,7 @@ const BookingOrderSchema = new Schema<IBookingOrder>(
       line2: String,
       city: { type: String, required: true },
       state: String,
-      pinCode: { type: String, required: true },
+      pinCode: String,
       coordinates: [Number],
     },
     fulfillmentType: {

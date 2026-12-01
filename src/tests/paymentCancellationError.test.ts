@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { formatPaymentCancellationError } from '../utils/paymentCancellationError';
 
 const disabledRefundMessage =
-  'Razorpay rejected the refund for the account or environment used for this payment. Your task and payment remain unchanged. Please contact ExtraHand support to verify the payment account and refund access, then retry cancellation.';
+  'We are unable to process your refund at the moment. Please contact our support team for assistance. Your cancellation has not been completed.';
 
 assert.equal(
   formatPaymentCancellationError(

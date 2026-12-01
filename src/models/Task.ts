@@ -35,6 +35,8 @@ export interface IProjectExecution {
 export interface ITask extends Document {
   title: string;
   description: string;
+  serviceIncludes?: string[];
+  serviceNotIncludes?: string[];
 
   category:
     // ── Legacy broad enums (kept for backward-compat) ──────────────────────
@@ -553,6 +555,8 @@ const TaskSchema = new Schema<ITask>(
   {
     title: { type: String, required: true, trim: true, maxlength: 200 },
     description: { type: String, required: true, trim: true, maxlength: 2000 },
+    serviceIncludes: [{ type: String, trim: true }],
+    serviceNotIncludes: [{ type: String, trim: true }],
 
     category: {
       type: String,

@@ -126,7 +126,7 @@ export type BookingAddress = {
   area?: string;
   city: string;
   state?: string;
-  pinCode: string;
+  pinCode?: string;
   coordinates?: [number, number];
 };
 
@@ -237,6 +237,8 @@ export type BookingLineInput = {
   unitPrice?: number;
   lineTotal?: number;
   taskDescription?: string;
+  serviceIncludes?: string[];
+  serviceNotIncludes?: string[];
   images?: string[];
   scheduledDate?: string;
   scheduledTimeStart?: string;
@@ -295,6 +297,8 @@ type ResolvedLine = {
   title: string;
   snapshotName: string;
   taskDescription?: string;
+  serviceIncludes?: string[];
+  serviceNotIncludes?: string[];
   images?: string[];
   schedule?: ResolvedBookNowLineSchedule;
   serviceFlowType?: ServiceFlowType;
@@ -319,6 +323,8 @@ type PendingBookingLine = {
   title: string;
   snapshotName: string;
   taskDescription?: string;
+  serviceIncludes?: string[];
+  serviceNotIncludes?: string[];
   images?: string[];
   scheduledDate?: string;
   scheduledTimeStart?: string;
@@ -589,6 +595,8 @@ function serializePendingLine(line: ResolvedLine): PendingBookingLine {
     title: line.title,
     snapshotName: line.snapshotName,
     taskDescription: line.taskDescription,
+    serviceIncludes: line.serviceIncludes,
+    serviceNotIncludes: line.serviceNotIncludes,
     images: Array.isArray(line.images) ? line.images.filter(Boolean) : undefined,
     skuId: line.skuId ? String(line.skuId) : undefined,
     variantId: line.variantId ? String(line.variantId) : undefined,
@@ -629,6 +637,8 @@ function deserializePendingLine(line: PendingBookingLine): ResolvedLine {
     title: line.title,
     snapshotName: line.snapshotName,
     taskDescription: line.taskDescription,
+    serviceIncludes: line.serviceIncludes,
+    serviceNotIncludes: line.serviceNotIncludes,
     images: Array.isArray(line.images) ? line.images.filter(Boolean) : undefined,
     schedule: schedule ?? undefined,
     serviceFlowType: line.serviceFlowType,
@@ -1221,6 +1231,13 @@ export class BookingService {
 
     const { lines: locationPricedLines } = await this.applyLocationPricesToClientLines(normalizedRawLines, address);
     const resolvedLines = await Promise.all(locationPricedLines.map((line) => this.resolveLine(line, address)));
+    if (params.operationsCreated) {
+      resolvedLines.forEach((line, index) => {
+        const sourceLine = normalizedRawLines[index];
+        line.serviceIncludes = sourceLine.serviceIncludes?.map((item) => item.trim()).filter(Boolean);
+        line.serviceNotIncludes = sourceLine.serviceNotIncludes?.map((item) => item.trim()).filter(Boolean);
+      });
+    }
 
     assertHourlySingleVisitCheckout({
       lines: resolvedLines,
@@ -2578,7 +2595,8 @@ export class BookingService {
           : null,
       ]
         .filter(Boolean)
-        .join('\n\n') || `Book Now: ${line.title}. Address: ${address.line1}, ${address.city} ${address.pinCode}.`;
+        .join('\n\n') ||
+        `Book Now: ${line.title}. Address: ${address.line1}, ${address.city}${address.pinCode ? ` ${address.pinCode}` : ''}.`;
       const partnerCategoryId = line.partnerCategoryId || resolvePartnerCategoryId(
         line.categorySlug ||
         (String(line.serviceType || order.serviceType || '').trim().toLowerCase() === 'painting'
@@ -2591,6 +2609,12 @@ export class BookingService {
           : {
               title: line.title,
               description,
+              ...(line.serviceIncludes?.length
+                ? { serviceIncludes: line.serviceIncludes }
+                : {}),
+              ...(line.serviceNotIncludes?.length
+                ? { serviceNotIncludes: line.serviceNotIncludes }
+                : {}),
               category: partnerCategoryId || normalizeBookNowTaskCategory(line.taskCategory),
               categorySlug:
                 line.categorySlug ||

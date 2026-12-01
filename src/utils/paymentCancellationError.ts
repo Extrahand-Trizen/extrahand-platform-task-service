@@ -1,5 +1,5 @@
 const RAZORPAY_REFUND_REJECTED_MESSAGE =
-  'Razorpay rejected the refund for the account or environment used for this payment. Your task and payment remain unchanged. Please contact ExtraHand support to verify the payment account and refund access, then retry cancellation.';
+  'We are unable to process your refund at the moment. Please contact our support team for assistance. Your cancellation has not been completed.';
 
 export function formatPaymentCancellationError(
   error: string | undefined,
