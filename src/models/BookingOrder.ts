@@ -37,6 +37,8 @@ export interface IBookingOrder extends Document {
   customerUid: string;
   customerProfileId: Types.ObjectId;
   status: BookingOrderStatus;
+  operationsCreated?: boolean;
+  operationsCreatedBy?: string;
   address: IBookingAddress;
   /**
    * How this visit starts. Missing on legacy package orders ⇒ treat as `scheduled`.
@@ -132,6 +134,8 @@ const BookingOrderSchema = new Schema<IBookingOrder>(
       default: 'awaiting_payment',
       index: true,
     },
+    operationsCreated: { type: Boolean, default: false, index: true },
+    operationsCreatedBy: { type: String, trim: true },
     address: {
       label: String,
       line1: { type: String, required: true },

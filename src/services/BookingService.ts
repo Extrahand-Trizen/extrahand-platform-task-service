@@ -1040,6 +1040,14 @@ export class BookingService {
     preferredHelperGender?: 'any' | 'male' | 'female' | string;
     serviceRecipient?: BookingServiceRecipient | unknown;
     preferredPartnerUid?: string;
+    operationsCreated?: boolean;
+    operationsCreatedBy?: string;
+    capturedPayment?: {
+      razorpayPaymentId: string;
+      expectedCustomerEmail?: string;
+      expectedCustomerPhone?: string;
+      createdByAdminId?: string;
+    };
   }) {
     const {
       customerUid,
@@ -1558,6 +1566,21 @@ export class BookingService {
       throw new ConflictError('Checkout attempt was already used for a different booking');
     }
     const candidateOrderId = existingAttemptOrder?.orderId || crypto.randomUUID();
+    if (params.capturedPayment) {
+      const paymentVerification = await PaymentClient.verifyCapturedBookingPayment({
+        bookingOrderId: candidateOrderId,
+        posterUid: customerUid,
+        amount: pricing.total,
+        razorpayPaymentId: params.capturedPayment.razorpayPaymentId,
+        expectedCustomerEmail: params.capturedPayment.expectedCustomerEmail,
+        expectedCustomerPhone: params.capturedPayment.expectedCustomerPhone,
+      });
+      if (!paymentVerification.success) {
+        throw new BadRequestError(
+          paymentVerification.error || 'Captured payment could not be verified',
+        );
+      }
+    }
     const primaryScheduleLine = resolvedLinesWithSchedule[0];
     const orderSchedule = orderScheduleFromLine(primaryScheduleLine);
 
@@ -1568,6 +1591,13 @@ export class BookingService {
           orderId: candidateOrderId,
           customerUid,
           customerProfileId,
+          operationsCreated: Boolean(params.operationsCreated || params.capturedPayment),
+          ...(params.operationsCreatedBy || params.capturedPayment?.createdByAdminId
+            ? {
+                operationsCreatedBy:
+                  params.operationsCreatedBy || params.capturedPayment?.createdByAdminId,
+              }
+            : {}),
           ...(checkoutAttemptId ? { checkoutAttemptId, checkoutRequestFingerprint } : {}),
           status: 'awaiting_payment',
           address,
@@ -1665,10 +1695,9 @@ export class BookingService {
         : 0;
       const normalizedCouponCode = String(couponCode || '').trim().toUpperCase() || undefined;
 
-      const escrowResult = await PaymentClient.createBookingEscrow({
+      const bookingEscrowParams = {
         taskId: placeholderTaskId,
         bookingOrderId: orderId,
-        idempotencyKey: `booknow_${orderId}`,
         posterUid: customerUid,
         amount: pricing.total,
         taskAmount: pricing.subtotal,
@@ -1677,6 +1706,12 @@ export class BookingService {
         metadata: {
           bookingOrderId: orderId,
           bookingMode: 'book_now',
+          ...(params.operationsCreatedBy || params.capturedPayment?.createdByAdminId
+            ? {
+                operationsCreatedBy:
+                  params.operationsCreatedBy || params.capturedPayment?.createdByAdminId,
+              }
+            : {}),
           ...(fulfillmentType ? { fulfillmentType } : {}),
           ...(isHourlyOrder ? { hourlyHelper: true } : {}),
           serviceFlowType: normalizedOrderServiceFlowType,
@@ -1743,23 +1778,42 @@ export class BookingService {
             durationMinutes: line.schedule?.durationMinutes ?? line.durationMinutes,
           })),
         },
-      });
+      };
+      const isUnpaidOperationsBooking = Boolean(
+        params.operationsCreated && !params.capturedPayment,
+      );
+      const escrowResult = isUnpaidOperationsBooking
+        ? null
+        : params.capturedPayment
+          ? await PaymentClient.createBookingEscrowFromCapturedPayment({
+              ...bookingEscrowParams,
+              razorpayPaymentId: params.capturedPayment.razorpayPaymentId,
+              expectedCustomerEmail: params.capturedPayment.expectedCustomerEmail,
+              expectedCustomerPhone: params.capturedPayment.expectedCustomerPhone,
+            })
+          : await PaymentClient.createBookingEscrow({
+              ...bookingEscrowParams,
+              idempotencyKey: `booknow_${orderId}`,
+            });
 
-      if (!escrowResult.success || !escrowResult.order?.id) {
+      if (escrowResult && (!escrowResult.success || !escrowResult.order?.id)) {
         throw new BadRequestError(escrowResult.error || 'Failed to create payment');
       }
 
-      if (!escrowResult.escrow?.escrowId) {
+      if (escrowResult && !escrowResult.escrow?.escrowId) {
         throw new BadRequestError(
           'Payment escrow was not saved. Please retry — ensure the payment service is connected to Postgres.',
         );
       }
 
-      order.paymentEscrowId = escrowResult.escrow.escrowId;
-      order.razorpayOrderId = escrowResult.order.id || escrowResult.escrow?.razorpayOrderId;
+      if (escrowResult?.escrow?.escrowId) {
+        order.paymentEscrowId = escrowResult.escrow.escrowId;
+        order.razorpayOrderId =
+          escrowResult.order?.id || escrowResult.escrow.razorpayOrderId;
+      }
 
       const escrowMeta =
-        escrowResult.escrow?.metadata && typeof escrowResult.escrow.metadata === 'object'
+        escrowResult?.escrow?.metadata && typeof escrowResult.escrow.metadata === 'object'
           ? (escrowResult.escrow.metadata as Record<string, unknown>)
           : {};
       if (escrowMeta.couponCode) {
@@ -1801,10 +1855,17 @@ export class BookingService {
       await order.save();
 
       const isFreeBooking = order.total === 0 || (finalPayableRaw != null && finalPayableRaw === 0);
+      const isCapturedOperationsBooking = Boolean(params.capturedPayment);
       let materializedTasks: InstanceType<typeof Task>[] = [];
 
-      if (isFreeBooking) {
-        order.paidAt = new Date();
+      if (isFreeBooking || isCapturedOperationsBooking || isUnpaidOperationsBooking) {
+        if (isCapturedOperationsBooking) {
+          order.status = 'payment_processing';
+          await order.save();
+        }
+        if (!isUnpaidOperationsBooking) {
+          order.paidAt = new Date();
+        }
         materializedTasks = await this.materializeBookingTasks(order);
         const autoAssigned =
           materializedTasks.length > 0 &&
@@ -1813,7 +1874,7 @@ export class BookingService {
         await order.save();
 
         const primaryTaskId = materializedTasks[0] ? String(materializedTasks[0]._id) : undefined;
-        if (escrowResult.escrow?.escrowId && primaryTaskId) {
+        if (escrowResult?.escrow?.escrowId && primaryTaskId) {
           try {
             const lineItems = await BookingItem.find({ orderId }).select('taskId skuSnapshot').lean();
             await PaymentClient.linkTaskToBookingEscrow({
@@ -1836,7 +1897,7 @@ export class BookingService {
           }
         }
 
-        if (autoAssigned && escrowResult.escrow?.escrowId && materializedTasks[0]?.assigneeUid) {
+        if (autoAssigned && escrowResult?.escrow?.escrowId && materializedTasks[0]?.assigneeUid) {
           try {
             await PaymentClient.attachPerformerToEscrow({
               escrowId: escrowResult.escrow.escrowId,
@@ -1851,7 +1912,13 @@ export class BookingService {
           }
         }
 
-        logger.info('Book Now 100% free booking directly confirmed and placed', {
+        logger.info(
+          isCapturedOperationsBooking
+            ? 'Operations Book Now booking paid and tasks materialized'
+            : isUnpaidOperationsBooking
+              ? 'Operations Book Now booking created unpaid and tasks materialized'
+              : 'Book Now 100% free booking directly confirmed and placed',
+          {
           orderId,
           customerUid,
           total: order.total,
@@ -1859,8 +1926,9 @@ export class BookingService {
           itemCount: resolvedLinesWithSchedule.length,
           serviceCount,
           taskCount: materializedTasks.length,
-          status: order.status,
-        });
+            status: order.status,
+          },
+        );
       } else {
         logger.info('Book Now booking checkout created (tasks deferred until payment)', {
           orderId,
@@ -1874,7 +1942,7 @@ export class BookingService {
       }
 
       const rawOrder =
-        escrowResult.order && typeof escrowResult.order === 'object'
+        escrowResult?.order && typeof escrowResult.order === 'object'
           ? (escrowResult.order as Record<string, unknown>)
           : null;
       const razorpayOrder = rawOrder
@@ -1888,9 +1956,14 @@ export class BookingService {
               ? { paymentEnvironment: rawOrder.paymentEnvironment }
               : {}),
           }
-        : escrowResult.order;
+        : escrowResult?.order;
 
-      if (!isFreeBooking && (!razorpayOrder || typeof (razorpayOrder as { keyId?: string }).keyId !== 'string')) {
+      if (
+        !isFreeBooking &&
+        !isCapturedOperationsBooking &&
+        !isUnpaidOperationsBooking &&
+        (!razorpayOrder || typeof (razorpayOrder as { keyId?: string }).keyId !== 'string')
+      ) {
         logger.warn('Book Now razorpayOrder missing keyId — client may use divergent checkout key', {
           orderId,
           razorpayOrderId: (razorpayOrder as { id?: string } | null)?.id,
@@ -1903,9 +1976,11 @@ export class BookingService {
         items: createdItems,
         task: materializedTasks[0] || null,
         tasks: materializedTasks,
-        escrow: escrowResult.escrow,
-        razorpayOrder,
+        escrow: escrowResult?.escrow,
+        razorpayOrder:
+          isCapturedOperationsBooking || isUnpaidOperationsBooking ? null : razorpayOrder,
         isFree: isFreeBooking,
+        isPaymentPending: isUnpaidOperationsBooking,
       };
     } catch (error) {
       logger.error('Book Now checkout remains persisted for idempotent recovery', {
@@ -2554,6 +2629,14 @@ export class BookingService {
               negotiationStatus: 'closed' as const,
               recurring: { enabled: false },
               bookingSource: 'book_now' as const,
+              ...(order.operationsCreated
+                ? {
+                    operationsCreated: true,
+                    operationsPaymentStatus:
+                      order.paymentEscrowId || order.paidAt ? ('paid' as const) : ('pending' as const),
+                    isTeamPosted: false,
+                  }
+                : {}),
               bookingOrderId: order.orderId,
               ...(item?._id ? { bookingItemId: String(item._id) } : {}),
               assignmentStatus: 'pending' as const,
@@ -2738,6 +2821,162 @@ export class BookingService {
 
   static async abandonUnpaidBooking(orderId: string, customerUid: string) {
     return abandonUnpaidBookingOrder(orderId, customerUid);
+  }
+
+  static async linkOperationsBookingPayment(params: {
+    orderId: string;
+    paymentReference: string;
+    linkedByAdminId: string;
+  }) {
+    const orderId = String(params.orderId || '').trim();
+    const paymentReference = String(params.paymentReference || '').trim();
+    if (!orderId || !paymentReference) {
+      throw new BadRequestError('Booking order and payment reference are required');
+    }
+    if (!paymentReference.startsWith('pay_') && !paymentReference.startsWith('escrow_')) {
+      throw new BadRequestError('Enter a Razorpay payment ID (pay_...) or Payins escrow ID (escrow_...)');
+    }
+
+    const order = await BookingOrder.findOne({ orderId }).exec();
+    if (!order) throw new NotFoundError('Booking order not found');
+    if (!order.operationsCreated) {
+      throw new BadRequestError('Payment can only be linked to operations-created bookings');
+    }
+    if (order.status === 'cancelled' || order.status === 'refunded') {
+      throw new BadRequestError('Payment cannot be linked to a cancelled or refunded booking');
+    }
+
+    const tasks = await Task.find({ bookingOrderId: order.orderId }).sort({ createdAt: 1 }).exec();
+    if (!tasks.length) {
+      throw new BadRequestError('No service tasks were found for this booking');
+    }
+    const bookingItems = await BookingItem.find({ orderId: order.orderId })
+      .select('taskId skuSnapshot')
+      .lean();
+    const lineItemTaskIds = bookingItems
+      .filter((item) => item.taskId)
+      .map((item) => ({
+        packageSlug: item.skuSnapshot?.slug,
+        taskId: String(item.taskId),
+      }));
+    let escrowResult: {
+      success: boolean;
+      escrow?: Record<string, any>;
+      order?: { id?: string };
+      error?: string;
+    };
+
+    if (paymentReference.startsWith('escrow_')) {
+      const linkedEscrow = await PaymentClient.linkExistingOperationsBookingEscrow({
+        escrowId: paymentReference,
+        taskId: String(tasks[0]._id),
+        bookingOrderId: order.orderId,
+        posterUid: order.customerUid,
+        amount: Number(order.total),
+        lineItemTaskIds,
+      });
+      escrowResult = {
+        success: linkedEscrow.success,
+        escrow: linkedEscrow.escrow,
+        order: { id: linkedEscrow.escrow?.razorpayOrderId },
+        error: linkedEscrow.error,
+      };
+    } else {
+      const profile = await ProfileUtils.getByProfileId(order.customerProfileId, 'email phone');
+      if (!profile) {
+        throw new BadRequestError('Could not load the customer profile to verify payment');
+      }
+
+      const verification = await PaymentClient.verifyCapturedBookingPayment({
+        bookingOrderId: order.orderId,
+        posterUid: order.customerUid,
+        amount: Number(order.total),
+        razorpayPaymentId: paymentReference,
+        expectedCustomerEmail: profile.email ? String(profile.email) : undefined,
+        expectedCustomerPhone: profile.phone ? String(profile.phone) : undefined,
+      });
+      if (!verification.success) {
+        throw new BadRequestError(
+          verification.error || 'Captured payment could not be verified',
+        );
+      }
+
+      escrowResult = await PaymentClient.createBookingEscrowFromCapturedPayment({
+        taskId: String(tasks[0]._id),
+        bookingOrderId: order.orderId,
+        posterUid: order.customerUid,
+        amount: Number(order.total),
+        taskAmount: Number(order.subtotal),
+        taskCategory: String(tasks[0].category || ''),
+        metadata: {
+          bookingOrderId: order.orderId,
+          bookingMode: 'book_now',
+          taskTitle:
+            tasks.length === 1 ? tasks[0].title : `Book Now (${tasks.length} services)`,
+          operationsCreated: true,
+          operationsCreatedBy: order.operationsCreatedBy || params.linkedByAdminId,
+          operationsPaymentLinkedBy: params.linkedByAdminId,
+          itemCount: tasks.length,
+          skuSlugs: bookingItems
+            .map((item) => item.skuSnapshot?.slug)
+            .filter((slug): slug is string => Boolean(slug)),
+        },
+        razorpayPaymentId: paymentReference,
+        expectedCustomerEmail: profile.email ? String(profile.email) : undefined,
+        expectedCustomerPhone: profile.phone ? String(profile.phone) : undefined,
+      });
+    }
+    if (!escrowResult.success || !escrowResult.escrow?.escrowId) {
+      throw new BadRequestError(
+        escrowResult.error || 'Failed to link captured payment to this booking',
+      );
+    }
+
+    const primaryTask = tasks[0];
+    if (paymentReference.startsWith('pay_')) {
+      const linkResult = await PaymentClient.linkTaskToBookingEscrow({
+        escrowId: escrowResult.escrow.escrowId,
+        taskId: String(primaryTask._id),
+        bookingOrderId: order.orderId,
+        lineItemTaskIds,
+      });
+      if (!linkResult.success) {
+        throw new BadRequestError(
+          linkResult.error || 'Payment was captured but could not be linked to the booking tasks',
+        );
+      }
+    }
+
+    order.paymentEscrowId = escrowResult.escrow.escrowId;
+    order.razorpayOrderId =
+      escrowResult.order?.id || escrowResult.escrow.razorpayOrderId;
+    order.paidAt = order.paidAt || new Date();
+    await order.save();
+
+    await Task.updateMany(
+      { bookingOrderId: order.orderId, operationsCreated: true },
+      { $set: { operationsPaymentStatus: 'paid' } },
+    );
+
+    if (primaryTask.assigneeUid) {
+      const attachResult = await PaymentClient.attachPerformerToEscrow({
+        escrowId: escrowResult.escrow.escrowId,
+        performerUid: primaryTask.assigneeUid,
+      });
+      if (!attachResult.success) {
+        logger.warn('Operations booking payment linked but assigned performer could not be attached', {
+          orderId: order.orderId,
+          escrowId: escrowResult.escrow.escrowId,
+          error: attachResult.error,
+        });
+      }
+    }
+
+    return {
+      order,
+      escrow: escrowResult.escrow,
+      tasks: await Task.find({ bookingOrderId: order.orderId }).exec(),
+    };
   }
 
   static async getSlotAvailability(

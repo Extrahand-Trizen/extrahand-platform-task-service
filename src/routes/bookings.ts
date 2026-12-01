@@ -8,6 +8,19 @@ const router = Router();
 
 router.use(serviceAuthMiddleware);
 
+router.get(
+  '/internal/operations/slot-availability',
+  asyncHandler(BookingController.getOperationsSlotAvailability),
+);
+router.post(
+  '/internal/operations',
+  asyncHandler(BookingController.createOperationsBooking),
+);
+router.post(
+  '/internal/operations/:orderId/payment',
+  asyncHandler(BookingController.linkOperationsBookingPayment),
+);
+
 router.post('/', authMiddleware, asyncHandler(BookingController.createBooking));
 router.get('/mine', authMiddleware, asyncHandler(BookingController.listMyOrders));
 router.get(

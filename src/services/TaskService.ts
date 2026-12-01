@@ -552,6 +552,24 @@ function getPendingAdditionalQuoteRequest(task: ITask): any | null {
   return requests.find((request) => request?.status === "pending") || null;
 }
 
+function emitTaskExecutionProgress(
+  taskId: string,
+  task: {
+    status?: unknown;
+    executionPhase?: unknown;
+    onTheWayAt?: unknown;
+    arrivedAt?: unknown;
+  },
+): void {
+  emitTaskStatusChanged(taskId, {
+    _id: taskId,
+    status: task.status,
+    executionPhase: task.executionPhase,
+    onTheWayAt: task.onTheWayAt,
+    arrivedAt: task.arrivedAt,
+  });
+}
+
 export class TaskService {
   /**
    * Get all tasks with optional filtering
@@ -3537,6 +3555,7 @@ export class TaskService {
             status,
             eventKey: 'TASK_UPDATED',
             entityType: 'task',
+            recipientRole: 'customer',
           };
 
           // Push notification (FCM)
@@ -4084,7 +4103,10 @@ export class TaskService {
             journeyStarted: journeyStartedRecord,
             updatedAt: now,
           });
-        } else if (needsJourneyStartedUpdate(qcOrder.journeyStarted, journeyStarted)) {
+        } else if (
+          needsJourneyStartedUpdate(qcOrder.journeyStarted, journeyStarted) ||
+          String(qcOrder.executionPhase || '').toLowerCase() !== 'on_the_way'
+        ) {
           await updateQcOrderById(qcOrder._id, {
             executionPhase: 'on_the_way',
             onTheWayAt: journeyStartedRecord.at,
@@ -4092,6 +4114,12 @@ export class TaskService {
             updatedAt: now,
           });
         }
+        emitTaskExecutionProgress(String(qcOrder._id), {
+          status: qcOrder.status,
+          executionPhase: 'on_the_way',
+          onTheWayAt: journeyStartedRecord.at,
+          arrivedAt: qcOrder.arrivedAt,
+        });
         const requesterUid = String(qcOrder.requesterUid || qcOrder.userId || '');
         const requesterName = String(qcOrder.customerName || qcOrder.address?.name || 'Customer');
         await enqueueStartOtpNotifications({
@@ -4209,12 +4237,16 @@ export class TaskService {
       invalidatePartnerLocationSubject(effectiveTaskId);
       if (effectiveTaskId !== taskId) invalidatePartnerLocationSubject(taskId);
     }
-    if (needsJourneyStartedUpdate(workTask.journeyStarted, journeyStarted)) {
+    if (
+      needsJourneyStartedUpdate(workTask.journeyStarted, journeyStarted) ||
+      String(workTask.executionPhase || '').toLowerCase() !== 'on_the_way'
+    ) {
       const updatedJourneyTask = await Task.findOneAndUpdate(
         {
           _id: workTask._id,
           status: 'assigned',
           $or: [
+            { executionPhase: { $ne: 'on_the_way' } },
             { 'journeyStarted.at': { $exists: false } },
             { 'journeyStarted.at': null },
             { 'journeyStarted.location.lat': { $exists: false } },
@@ -4242,6 +4274,8 @@ export class TaskService {
       invalidatePartnerLocationSubject(effectiveTaskId);
       if (effectiveTaskId !== taskId) invalidatePartnerLocationSubject(taskId);
     }
+
+    emitTaskExecutionProgress(effectiveTaskId, workTask);
 
     const { workTitle: workTitleForOtp, visitNumber } =
       await RecurringVisitService.resolveStartOtpWorkTitle(workTask);
@@ -4414,7 +4448,9 @@ export class TaskService {
           });
         }
         const updated = await findQcOrderById(qcOrder._id);
-        return normalizeQcOrderToTask(updated) as unknown as ITask;
+        const updatedTask = normalizeQcOrderToTask(updated) as unknown as ITask;
+        emitTaskExecutionProgress(String(qcOrder._id), updatedTask);
+        return updatedTask;
       }
 
       throw new NotFoundError("Task not found");
@@ -4916,7 +4952,9 @@ export class TaskService {
           updatedAt: now,
         });
         const updated = await findQcOrderById(qcOrder._id);
-        return normalizeQcOrderToTask(updated) as unknown as ITask;
+        const updatedTask = normalizeQcOrderToTask(updated) as unknown as ITask;
+        emitTaskExecutionProgress(String(qcOrder._id), updatedTask);
+        return updatedTask;
       }
       throw new NotFoundError("Task not found");
     }
@@ -4952,6 +4990,7 @@ export class TaskService {
     if (effectiveTaskId !== taskId) {
       TaskService.invalidateTaskCache(taskId);
     }
+    emitTaskExecutionProgress(effectiveTaskId, updated);
     return updated as unknown as ITask;
   }
 
