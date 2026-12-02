@@ -556,7 +556,10 @@ export class BookingController {
       return;
     }
 
-    const data = await BookingService.listCustomerPendingRefundFollowUps(user.uid);
+    const data = await BookingService.listCustomerPendingRefundFollowUps(
+      user.uid,
+      user.profileId?.toString(),
+    );
     res.json({ success: true, data });
   }
 

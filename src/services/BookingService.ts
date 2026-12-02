@@ -893,8 +893,18 @@ export class BookingService {
     };
   }
 
-  static async listCustomerPendingRefundFollowUps(customerUid: string): Promise<Array<Record<string, unknown>>> {
-    const orders = await BookingOrder.find({ customerUid })
+  static async listCustomerPendingRefundFollowUps(
+    customerUid: string,
+    profileId?: string,
+  ): Promise<Array<Record<string, unknown>>> {
+    const customerIdentities = Array.from(
+      new Set([customerUid, profileId].map((value) => String(value || '').trim()).filter(Boolean)),
+    );
+    const profileObjectId =
+      profileId && mongoose.isValidObjectId(profileId)
+        ? new mongoose.Types.ObjectId(profileId)
+        : undefined;
+    const orders = await BookingOrder.find({ customerUid: { $in: customerIdentities } })
       .select('orderId customerUid total serviceType bookingKind refundFollowUpStatus refundFollowUpError cancelledAt updatedAt createdAt operationsCreated')
       .lean();
     const orderIds = orders.map((order) => order.orderId);
@@ -906,19 +916,28 @@ export class BookingService {
           }).lean()
         : Promise.resolve([]),
       BookingOrder.find({
-        customerUid,
+        customerUid: { $in: customerIdentities },
         refundFollowUpStatus: 'pending_admin',
       })
         .select('orderId customerUid total serviceType bookingKind refundFollowUpError cancelledAt updatedAt createdAt operationsCreated')
         .lean(),
       Task.find({
         status: 'cancelled',
-        requesterUid: customerUid,
         cancellationRefundStatus: 'pending_admin',
-        $or: [
-          { bookingOrderId: { $exists: false } },
-          { bookingOrderId: null },
-          { bookingOrderId: '' },
+        $and: [
+          {
+            $or: [
+              { requesterUid: { $in: customerIdentities } },
+              ...(profileObjectId ? [{ requesterId: profileObjectId }] : []),
+            ],
+          },
+          {
+            $or: [
+              { bookingOrderId: { $exists: false } },
+              { bookingOrderId: null },
+              { bookingOrderId: '' },
+            ],
+          },
         ],
       })
         .select('_id title budget cancelledAt updatedAt createdAt')
