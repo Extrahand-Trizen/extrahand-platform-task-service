@@ -3,6 +3,18 @@ import logger from '../config/logger';
 import { QcDatabase } from '../config/qcDatabase';
 import { QC_DEFAULT_DELIVERY_FEE_INR } from '../constants/quickCommerce';
 
+export function unassignedQcOrderFilter(): Record<string, unknown> {
+  return {
+    partnerId: null,
+    assigneeId: null,
+    partnerUid: null,
+    assigneeUid: null,
+    'assignedTo.userId': null,
+    'assignedTo.profileId': null,
+    assignmentStatus: { $in: ['pending', null] },
+  };
+}
+
 /**
  * Normalizes a raw customerorders document into an ITask-compatible shape
  * so that all task endpoints, workflows, and mobile screens handle Quick Commerce works
