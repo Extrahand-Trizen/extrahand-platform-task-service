@@ -1025,18 +1025,19 @@ export class AssignmentService {
           body: `You have been unassigned from task "${task.title}" by operations.`,
           type: 'info',
           category: 'taskUpdates',
-          data: { taskId, action: 'unassigned' },
+          data: { taskId, action: 'unassigned', recipientRole: 'partner' },
         });
 
         await NotificationClient.send({
           eventKey: NOTIFICATION_EVENT_KEYS.TASK_UPDATED,
           category: 'taskUpdates',
+          recipientRole: 'partner',
           actorId: unassignedByUid,
           recipients: [oldHelperUid],
           entity: { type: 'task', id: taskId },
           title: 'Task unassigned',
           body: `You have been unassigned from task "${task.title}" by operations.`,
-          data: { taskId, action: 'unassigned' },
+          data: { taskId, action: 'unassigned', recipientRole: 'partner' },
         });
       } catch (err: any) {
         logger.warn('Failed to send unassign notification to helper', { taskId, error: err?.message });

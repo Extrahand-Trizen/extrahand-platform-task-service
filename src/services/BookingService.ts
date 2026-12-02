@@ -87,6 +87,7 @@ import {
   isHourlyBookingFromHints,
   resolveTaskStartForCancellationPolicy,
 } from './cancellation/cancellationContext';
+import { resolveCancellationRefundStatus } from '../utils/cancellationRefundStatus';
 import { config } from '../config/env';
 import {
   DAILY_LABOUR_ACTIVE,
@@ -133,33 +134,16 @@ function extractCancellationRefundAmount(result: unknown): string | undefined {
     : undefined;
 }
 
-function resolveCancellationRefundStatus(
-  result: unknown,
-  fallbackRefundAmountPaise = 0,
-  followUpStatus?: BookingRefundFollowUpStatus,
-): 'not_required' | 'initiated' | 'pending_admin' {
-  if (followUpStatus === 'pending_admin') return 'pending_admin';
-  const paymentResult =
-    result && typeof result === 'object'
-      ? (result as {
-          refundPending?: unknown;
-          refundRequired?: unknown;
-          refund?: { refundId?: unknown } | null;
-        })
-      : {};
-  if (paymentResult.refundPending === true) return 'pending_admin';
-  if (typeof paymentResult.refundRequired === 'boolean') {
-    return paymentResult.refundRequired ? 'initiated' : 'not_required';
-  }
-  if (String(paymentResult.refund?.refundId || '').trim()) return 'initiated';
-  return fallbackRefundAmountPaise > 0 ? 'initiated' : 'not_required';
-}
-
 function extractCancellationRefundId(result: unknown): string | undefined {
   if (!result || typeof result !== 'object') return undefined;
   const refund = (result as { refund?: unknown }).refund;
   if (!refund || typeof refund !== 'object') return undefined;
-  const refundId = String((refund as { refundId?: unknown }).refundId || '').trim();
+  const refundRecord = refund as { amount?: unknown; refundAmount?: unknown; refundId?: unknown };
+  const amount = refundRecord.refundAmount ?? refundRecord.amount;
+  if (amount != null && Number.isFinite(Number(amount)) && Number(amount) <= 0) {
+    return undefined;
+  }
+  const refundId = String(refundRecord.refundId || '').trim();
   return refundId || undefined;
 }
 

@@ -48,6 +48,7 @@ import { notifyHelperRevisionRequested } from './revisionRequestedNotifications'
 import { isBookNowTaskForCompletion } from '../utils/isBookNowTaskForCompletion';
 import { assertMongoObjectIdTaskId } from '../utils/isMongoObjectId';
 import { assertBookNowRaiseIssueAllowed } from '../utils/bookNowRaiseIssueWindow';
+import { resolveCancellationRefundStatus } from '../utils/cancellationRefundStatus';
 import { BOOK_NOW_PARTNER_PAYOUT_COPY } from '../constants/bookNowPartnerPayoutCopy';
 import { buildCreateTaskApiResponse } from '../utils/buildCreateTaskApiResponse';
 import { applyTaskAreaToLocation } from '../utils/resolveTaskArea';
@@ -3483,17 +3484,11 @@ export class TaskService {
           ? (cancellationPaymentResult.refund as { refundId?: unknown })
           : null;
       const refundId = String(refund?.refundId || '').trim();
-      const refundRequired =
-        typeof cancellationPaymentResult?.refundRequired === 'boolean'
-          ? cancellationPaymentResult.refundRequired
-          : Boolean(refundId);
       updateData.cancellationRefundStatus =
-        cancellationPaymentResult?.refundPending === true
-          ? 'pending_admin'
-          : refundRequired
-            ? 'initiated'
-            : 'not_required';
-      if (refundId) updateData.cancellationRefundId = refundId;
+        resolveCancellationRefundStatus(cancellationPaymentResult);
+      if (refundId && updateData.cancellationRefundStatus !== 'not_required') {
+        updateData.cancellationRefundId = refundId;
+      }
     }
 
     // Clear OTP state once task leaves assigned state.
