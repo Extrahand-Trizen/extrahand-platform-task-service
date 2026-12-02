@@ -9,7 +9,11 @@ import { CatalogService } from '../services/CatalogService';
 import { resolvePartnerMatchConditions, normalizeCategory } from '../services/partnerVisibility';
 import { CancellationPassService } from '../services/CancellationPassService';
 import { serializeBookNowLeadExecutionFields } from '../utils/bookNowLeadSerialization';
-import { normalizeQcOrderToTask, findQcOrdersForPartner } from '../utils/qcOrderTaskAdapter';
+import {
+  normalizeQcOrderToTask,
+  findQcOrdersForPartner,
+  unassignedQcOrderFilter,
+} from '../utils/qcOrderTaskAdapter';
 import { QcDatabase } from '../config/qcDatabase';
 import {
   QC_AVAILABLE_ORDERS_MAX_DISTANCE_KM,
@@ -23,7 +27,9 @@ import { NotificationClient } from '../services/NotificationClient';
 import { NOTIFICATION_EVENT_KEYS } from '../constants/notifications';
 import {
   BookNowAutoAssignService,
+  getPartnerBookNowOfferAreas,
   isBookNowOfferBeforeScheduledStart,
+  partnerMatchesBookNowTaskWorkArea,
 } from '../services/BookNowAutoAssignService';
 import { isDeliveryPartner } from '../services/QcOrderAutoAssignService';
 import { undispatchedBookNowOfferFilter } from '../utils/bookNowOfferState';
@@ -392,21 +398,8 @@ export class PartnerBookNowController {
 
     // Query unassigned orders that are paid/placed/ready for delivery
     const unassignedOrders = await CustomerOrders.find({
-      $and: [
-        {
-          $or: [
-            { partnerId: null },
-            { partnerId: { $exists: false } },
-            { assigneeId: null },
-            { assigneeId: { $exists: false } },
-            { assignmentStatus: 'pending' },
-            { assignmentStatus: { $exists: false } },
-          ],
-        },
-        {
-          status: { $in: ['PAID', 'PLACED', 'CONFIRMED', 'PENDING_ACCEPT', 'ACCEPTED', 'open'] },
-        },
-      ],
+      ...unassignedQcOrderFilter(),
+      status: { $in: ['PAID', 'PLACED', 'CONFIRMED', 'PENDING_ACCEPT', 'ACCEPTED', 'open'] },
     })
       .sort({ createdAt: -1 })
       .limit(100)
@@ -973,9 +966,33 @@ export class PartnerBookNowController {
       .lean() as Record<string, any>[];
 
     const Profile = mongoose.connection.collection('profiles');
+    const partnerProfile = await Profile.findOne(
+      { uid },
+      {
+        projection: {
+          helperWorkAreas: 1,
+          'partnerProfile.workAreas': 1,
+          'location.addressDetails.city': 1,
+          'location.city': 1,
+          'homeLocation.addressDetails.city': 1,
+          'homeLocation.city': 1,
+          'savedAddresses.city': 1,
+          'savedAddresses.isDefault': 1,
+        },
+      },
+    );
     const offers = await Promise.all(
       tasks
-        .filter((task) => isBookNowOfferBeforeScheduledStart(task as ITask))
+        .filter(
+          (task) =>
+            isBookNowOfferBeforeScheduledStart(task as ITask) &&
+            partnerProfile &&
+            partnerMatchesBookNowTaskWorkArea(
+              partnerProfile as Record<string, unknown>,
+              task as ITask,
+              uid,
+            ),
+        )
         .map(async (task) => {
         let requesterName = 'Customer';
         if (task.requesterId) {
@@ -999,6 +1016,7 @@ export class PartnerBookNowController {
           createdAt: task.createdAt,
           requesterName,
           offerStage: task.assignmentOffer?.stage,
+          offerAreas: getPartnerBookNowOfferAreas(task as ITask, uid),
         };
         }),
     );

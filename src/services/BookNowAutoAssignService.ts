@@ -547,6 +547,47 @@ function partnerMatchesWorkArea(workAreas: string[], areaKey: string): boolean {
   return workAreas.some((area) => normalizeArea(area) === areaKey);
 }
 
+export function getPartnerBookNowOfferAreas(task: ITask, partnerUid: string): string[] {
+  return (task.dispatchLogs || [])
+    .filter((dispatchArea) =>
+      dispatchArea.candidates.some(
+        (candidate) =>
+          candidate.partnerUid === partnerUid && Boolean(candidate.notifiedAt),
+      ),
+    )
+    .map(({ area }) => area);
+}
+
+export function partnerMatchesBookNowTaskWorkArea(
+  profile: Record<string, unknown>,
+  task: ITask,
+  partnerUid?: string,
+): boolean {
+  const partnerProfile = (profile.partnerProfile as Record<string, unknown>) || {};
+  const workAreas = getPartnerWorkAreaValues(
+    partnerProfile.workAreas,
+    profile.helperWorkAreas,
+  );
+  const notifiedAreas = partnerUid
+    ? getPartnerBookNowOfferAreas(task, partnerUid)
+    : [];
+  if (notifiedAreas.length > 0) {
+    const partnerCity = normalizeArea(getPartnerLocationCity(profile));
+    return notifiedAreas.some(
+      (area) =>
+        partnerMatchesWorkArea(workAreas, normalizeArea(area)) ||
+        normalizeArea(area) === partnerCity,
+    );
+  }
+
+  const matchesSelectedWorkArea =
+    workAreas.length > 0 &&
+    buildOrderedWorkAreasForDispatch(task).some(({ area }) =>
+      partnerMatchesWorkArea(workAreas, normalizeArea(area)),
+    );
+  return matchesSelectedWorkArea || partnerLocationMatchesTaskCity(profile, task);
+}
+
 function resolvePartnerDistanceKm(
   taskCoords: { lng: number; lat: number } | null,
   profile: Record<string, unknown>,

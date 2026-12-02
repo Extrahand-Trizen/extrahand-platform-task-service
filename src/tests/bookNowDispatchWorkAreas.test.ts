@@ -9,6 +9,8 @@ import {
   hasAcceptedPreferredOffer,
   getPartnerCategoryValues,
   getPartnerWorkAreaValues,
+  getPartnerBookNowOfferAreas,
+  partnerMatchesBookNowTaskWorkArea,
   isConfiguredOfferPartner,
   isApplicableAreaRuleForTask,
   isEligiblePartnerForBookNowTask,
@@ -201,6 +203,68 @@ const siddipetTask = {
     coordinates: [78.8525, 18.1018],
   },
 } as any;
+
+assert.equal(
+  partnerMatchesBookNowTaskWorkArea(
+    { helperWorkAreas: ['Shivaji Nagar'], location: { addressDetails: { city: 'Siddipet' } } },
+    siddipetTask,
+  ),
+  true,
+  'An offer remains visible when its task area is still selected',
+);
+assert.equal(
+  partnerMatchesBookNowTaskWorkArea(
+    { helperWorkAreas: ['another-area'], location: { addressDetails: { city: 'Warangal' } } },
+    siddipetTask,
+  ),
+  false,
+  'A task-area offer is hidden after removal when neither selected areas nor the partner city match',
+);
+assert.equal(
+  partnerMatchesBookNowTaskWorkArea(
+    { helperWorkAreas: ['another-area'], location: { addressDetails: { city: 'Warangal' } } },
+    { location: { taskArea: 'Kareemabad', city: 'Warangal' } } as any,
+  ),
+  true,
+  'An offer dispatched for the partner city remains visible after a neighborhood area is removed',
+);
+const kareemabadDispatchedTask = {
+  location: { taskArea: 'Kareemabad', city: 'Warangal' },
+  dispatchLogs: [
+    {
+      area: 'Kareemabad',
+      candidates: [{ partnerUid: 'partner-uid', notifiedAt: new Date() }],
+    },
+  ],
+} as any;
+const warangalDispatchedTask = {
+  ...kareemabadDispatchedTask,
+  dispatchLogs: [
+    {
+      area: 'Warangal',
+      candidates: [{ partnerUid: 'partner-uid', notifiedAt: new Date() }],
+    },
+  ],
+} as any;
+const warangalPartner = {
+  helperWorkAreas: ['cherlapally'],
+  location: { addressDetails: { city: 'Warangal' } },
+};
+assert.equal(
+  partnerMatchesBookNowTaskWorkArea(warangalPartner, kareemabadDispatchedTask, 'partner-uid'),
+  false,
+  'A notification routed only through a removed neighborhood is hidden even within the base city',
+);
+assert.equal(
+  partnerMatchesBookNowTaskWorkArea(warangalPartner, warangalDispatchedTask, 'partner-uid'),
+  true,
+  'A notification routed through the partner base city remains visible',
+);
+assert.deepStrictEqual(
+  getPartnerBookNowOfferAreas(warangalDispatchedTask, 'partner-uid'),
+  ['Warangal'],
+  'Offer delivery area is resolved from the notified dispatch candidate',
+);
 
 const siddipetAreas = buildOrderedWorkAreasForDispatch(siddipetTask);
 assert.deepStrictEqual(
