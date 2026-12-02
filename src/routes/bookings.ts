@@ -28,6 +28,11 @@ router.post(
 router.post('/', authMiddleware, asyncHandler(BookingController.createBooking));
 router.get('/mine', authMiddleware, asyncHandler(BookingController.listMyOrders));
 router.get(
+  '/refund-follow-ups/mine',
+  authMiddleware,
+  asyncHandler(BookingController.listMyPendingRefundFollowUps),
+);
+router.get(
   '/slot-availability',
   authMiddleware,
   asyncHandler(BookingController.getSlotAvailability),

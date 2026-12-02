@@ -546,6 +546,20 @@ export class BookingController {
     res.json({ success: true, data });
   }
 
+  static async listMyPendingRefundFollowUps(
+    req: AuthenticatedRequest,
+    res: Response,
+  ): Promise<void> {
+    const user = req.user;
+    if (!user?.uid) {
+      res.status(401).json({ success: false, error: 'Authentication required' });
+      return;
+    }
+
+    const data = await BookingService.listCustomerPendingRefundFollowUps(user.uid);
+    res.json({ success: true, data });
+  }
+
   static async cancelOrder(req: AuthenticatedRequest, res: Response): Promise<void> {
     const user = req.user;
     if (!user?.uid) {

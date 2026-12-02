@@ -776,8 +776,33 @@ export class BookingService {
       ];
     }
 
+    const taskFilter: Record<string, unknown> = {
+      status: 'cancelled',
+      cancellationRefundStatus: 'pending_admin',
+      $or: [
+        { bookingOrderId: { $exists: false } },
+        { bookingOrderId: null },
+        { bookingOrderId: '' },
+      ],
+      ...(params.postedBy === 'team_member'
+        ? { operationsCreated: true }
+        : params.postedBy === 'customer'
+          ? { operationsCreated: { $ne: true } }
+          : {}),
+    };
+    if (searchRegex) {
+      taskFilter.$and = [
+        {
+          $or: [
+            { title: searchRegex },
+            { requesterUid: searchRegex },
+          ],
+        },
+      ];
+    }
+
     const fetchLimit = params.offset + params.limit;
-    const [items, itemTotal, orders, orderTotal] = await Promise.all([
+    const [items, itemTotal, orders, orderTotal, genericTasks, taskTotal] = await Promise.all([
       BookingItem.find(itemFilter)
         .sort({ updatedAt: -1, _id: -1 })
         .limit(fetchLimit)
@@ -788,11 +813,16 @@ export class BookingService {
         .limit(fetchLimit)
         .lean(),
       BookingOrder.countDocuments(orderFilter),
+      Task.find(taskFilter)
+        .sort({ updatedAt: -1, _id: -1 })
+        .limit(fetchLimit)
+        .lean(),
+      Task.countDocuments(taskFilter),
     ]);
 
     const itemOrderIds = [...new Set(items.map((item) => item.orderId))];
     const taskIds = items.flatMap((item) => (item.taskId ? [item.taskId] : []));
-    const [relatedOrders, tasks] = await Promise.all([
+    const [relatedOrders, itemTasks] = await Promise.all([
       BookingOrder.find({ orderId: { $in: itemOrderIds } })
         .select(
           'orderId customerUid total serviceType bookingKind operationsCreated operationsCreatedBy refundFollowUpError',
@@ -803,7 +833,7 @@ export class BookingService {
         .lean(),
     ]);
     const orderById = new Map(relatedOrders.map((order) => [order.orderId, order]));
-    const taskById = new Map(tasks.map((task) => [String(task._id), task.title]));
+    const taskById = new Map(itemTasks.map((task) => [String(task._id), task.title]));
 
     const rows = [
       ...items.map((item) => {
@@ -838,6 +868,17 @@ export class BookingService {
         occurredAt: order.cancelledAt?.toISOString() || order.updatedAt?.toISOString(),
         updatedAt: order.updatedAt?.toISOString(),
       })),
+      ...genericTasks.map((task) => ({
+        id: `task:${String(task._id)}`,
+        taskId: String(task._id),
+        taskTitle: task.title,
+        customerUid: task.requesterUid,
+        postedBy: task.operationsCreated ? 'team_member' : 'customer',
+        serviceName: task.title || 'Cancelled work',
+        serviceAmount: task.budget?.amount,
+        occurredAt: task.cancelledAt?.toISOString() || task.updatedAt?.toISOString(),
+        updatedAt: task.updatedAt?.toISOString(),
+      })),
     ];
 
     rows.sort(
@@ -848,8 +889,100 @@ export class BookingService {
 
     return {
       rows: rows.slice(params.offset, params.offset + params.limit),
-      total: itemTotal + orderTotal,
+      total: itemTotal + orderTotal + taskTotal,
     };
+  }
+
+  static async listCustomerPendingRefundFollowUps(customerUid: string): Promise<Array<Record<string, unknown>>> {
+    const orders = await BookingOrder.find({ customerUid })
+      .select('orderId customerUid total serviceType bookingKind refundFollowUpStatus refundFollowUpError cancelledAt updatedAt createdAt operationsCreated')
+      .lean();
+    const orderIds = orders.map((order) => order.orderId);
+    const [pendingItems, pendingOrders, genericTasks] = await Promise.all([
+      orderIds.length > 0
+        ? BookingItem.find({
+            orderId: { $in: orderIds },
+            refundFollowUpStatus: 'pending_admin',
+          }).lean()
+        : Promise.resolve([]),
+      BookingOrder.find({
+        customerUid,
+        refundFollowUpStatus: 'pending_admin',
+      })
+        .select('orderId customerUid total serviceType bookingKind refundFollowUpError cancelledAt updatedAt createdAt operationsCreated')
+        .lean(),
+      Task.find({
+        status: 'cancelled',
+        requesterUid: customerUid,
+        cancellationRefundStatus: 'pending_admin',
+        $or: [
+          { bookingOrderId: { $exists: false } },
+          { bookingOrderId: null },
+          { bookingOrderId: '' },
+        ],
+      })
+        .select('_id title budget cancelledAt updatedAt createdAt')
+        .lean(),
+    ]);
+
+    const itemOrderIds = new Set(pendingItems.map((item) => item.orderId));
+    const relatedTaskIds = pendingItems
+      .map((item) => item.taskId)
+      .filter((taskId) => Boolean(taskId));
+    const [relatedOrders, itemTasks] = await Promise.all([
+      pendingItems.length > 0
+        ? BookingOrder.find({ orderId: { $in: Array.from(itemOrderIds) } })
+            .select('orderId customerUid serviceType bookingKind refundFollowUpError')
+            .lean()
+        : Promise.resolve([]),
+      relatedTaskIds.length > 0
+        ? Task.find({ _id: { $in: relatedTaskIds } }).select('_id title').lean()
+        : Promise.resolve([]),
+    ]);
+    const orderById = new Map(relatedOrders.map((order) => [order.orderId, order]));
+    const taskTitleById = new Map(itemTasks.map((task) => [String(task._id), task.title]));
+
+    const rows = [
+      ...pendingItems.map((item) => {
+        const order = orderById.get(item.orderId);
+        const taskId = item.taskId ? String(item.taskId) : undefined;
+        return {
+          id: String(item._id),
+          bookingOrderId: item.orderId,
+          bookingItemId: String(item._id),
+          taskId,
+          taskTitle: taskId ? taskTitleById.get(taskId) : undefined,
+          serviceName: item.skuSnapshot?.name || item.skuSnapshot?.slug || 'Book Now service',
+          occurredAt: (item.cancelledAt || item.updatedAt || item.createdAt)?.toISOString(),
+          refundFollowUpStatus: item.refundFollowUpStatus,
+          refundError: item.refundFollowUpError || order?.refundFollowUpError,
+        };
+      }),
+      ...pendingOrders
+        .filter((order) => !itemOrderIds.has(order.orderId))
+        .map((order) => ({
+          id: `order:${order.orderId}`,
+          bookingOrderId: order.orderId,
+          serviceName: order.serviceType || order.bookingKind || 'Booking',
+          occurredAt: (order.cancelledAt || order.updatedAt || order.createdAt)?.toISOString(),
+          refundFollowUpStatus: order.refundFollowUpStatus,
+          refundError: order.refundFollowUpError,
+        })),
+      ...genericTasks.map((task) => ({
+        id: `task:${String(task._id)}`,
+        taskId: String(task._id),
+        taskTitle: task.title,
+        serviceName: task.title || 'Cancelled work',
+        occurredAt: (task.cancelledAt || task.updatedAt || task.createdAt)?.toISOString(),
+        refundFollowUpStatus: task.cancellationRefundStatus,
+      })),
+    ];
+
+    return rows.sort(
+      (left, right) =>
+        new Date(String(right.occurredAt || 0)).getTime() -
+        new Date(String(left.occurredAt || 0)).getTime(),
+    );
   }
 
   static async getFirstBookingEligibleCustomerUids(uids: string[]): Promise<string[]> {
