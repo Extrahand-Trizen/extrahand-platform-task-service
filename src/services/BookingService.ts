@@ -940,7 +940,7 @@ export class BookingService {
           },
         ],
       })
-        .select('_id title budget cancelledAt updatedAt createdAt')
+        .select('_id title budget cancellationRefundStatus cancelledAt updatedAt createdAt')
         .lean(),
     ]);
 
