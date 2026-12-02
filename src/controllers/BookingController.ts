@@ -1,10 +1,341 @@
 import { Request, Response } from 'express';
-import { BookingService } from '../services/BookingService';
+import { BookingService, type BookingAddress } from '../services/BookingService';
+import { CatalogService } from '../services/CatalogService';
 import { HourlyHelperAvailabilityService } from '../services/HourlyHelperAvailabilityService';
 import { AuthenticatedRequest } from '../types';
-import { BadRequestError } from '../errors/AppError';
+import { BadRequestError, ForbiddenError } from '../errors/AppError';
+import mongoose from 'mongoose';
+import { ProfileUtils } from '../utils/ProfileUtils';
+import logger from '../config/logger';
+import {
+  buildOperationsBookingTaskScope,
+  normalizeOperationsScopeSlug,
+} from '../utils/operationsBookingTaskDescription';
+
+function resolveSavedLocationParts(source: any, address: string): { city: string; pinCode: string } {
+  const details = source.addressDetails || {};
+  const parts = address.split(',').map((part) => part.trim()).filter(Boolean);
+  let city = String(details.city || source.city || '').trim();
+  let pinCode = String(
+    details.pinCode || source.pinCode || details.postalCode || source.postalCode || '',
+  ).trim();
+
+  if (/^\d{6}$/.test(city)) {
+    if (!pinCode) pinCode = city;
+    city = '';
+  }
+  if (!/^\d{6}$/.test(pinCode)) {
+    pinCode = address.match(/\b\d{6}\b/)?.[0] || '';
+  }
+
+  const cityParts = parts
+    .map((part) => part.replace(/\b\d{6}\b/g, '').trim())
+    .filter((part) => part && !part.includes('+'));
+  const inferredCity =
+    cityParts.length >= 3
+      ? cityParts[cityParts.length - 3]
+      : cityParts.length >= 2
+        ? cityParts[cityParts.length - 2]
+        : cityParts[0] || '';
+  if (
+    !city ||
+    (cityParts.length > 0 &&
+      !parts.some((part) => part.toLowerCase() === city.toLowerCase()))
+  ) {
+    city = inferredCity || String(details.area || '').trim();
+  }
+
+  return { city, pinCode };
+}
+
+function resolveOperationsAddress(profile: any, addressRef: string): BookingAddress | null {
+  let source: any;
+  if (addressRef.startsWith('saved:')) {
+    const index = Number(addressRef.slice('saved:'.length));
+    if (!Number.isInteger(index) || index < 0) return null;
+    source = Array.isArray(profile.savedAddresses) ? profile.savedAddresses[index] : null;
+  } else if (addressRef === 'home') {
+    source = profile.homeLocation;
+  } else if (addressRef === 'current') {
+    source = profile.location;
+  } else {
+    return null;
+  }
+  if (!source) return null;
+
+  const details = source.addressDetails || {};
+  const line1 = String(
+    source.address ||
+    [details.doorNo, details.landmark, details.area].filter(Boolean).join(', '),
+  ).trim();
+  const { city, pinCode } = resolveSavedLocationParts(source, line1);
+  if (!line1 || !city) return null;
+
+  return {
+    ...(source.label ? { label: String(source.label) } : {}),
+    line1,
+    ...(details.area ? { line2: String(details.area), area: String(details.area) } : {}),
+    city,
+    ...(source.state || details.state
+      ? { state: String(source.state || details.state) }
+      : {}),
+    ...(pinCode ? { pinCode } : {}),
+    ...(Array.isArray(source.coordinates) && source.coordinates.length === 2
+      ? { coordinates: source.coordinates.map(Number) as [number, number] }
+      : {}),
+  };
+}
+
+function resolveOneTimeOperationsAddress(source: any): BookingAddress | null {
+  if (!source || typeof source !== 'object' || Array.isArray(source)) return null;
+  const line1 = String(source.address || '').trim();
+  const area = String(source.area || '').trim();
+  const city = String(source.city || '').trim();
+  const state = String(source.state || '').trim();
+  const rawPinCode = String(source.pinCode || '').trim();
+  const pinCode = /^\d{6}$/.test(rawPinCode) ? rawPinCode : undefined;
+  if (!line1 || !city) return null;
+  const longitude = Number(source.coordinates?.[0]);
+  const latitude = Number(source.coordinates?.[1]);
+  const hasValidCoordinates =
+    Array.isArray(source.coordinates) &&
+    source.coordinates.length === 2 &&
+    Number.isFinite(longitude) &&
+    Number.isFinite(latitude) &&
+    longitude >= -180 &&
+    longitude <= 180 &&
+    latitude >= -90 &&
+    latitude <= 90;
+
+  return {
+    label: 'Operations booking',
+    line1,
+    ...(area ? { line2: area, area } : {}),
+    city,
+    ...(state ? { state } : {}),
+    ...(pinCode ? { pinCode } : {}),
+    ...(hasValidCoordinates ? { coordinates: [longitude, latitude] as [number, number] } : {}),
+  };
+}
 
 export class BookingController {
+  static async getInternalPendingRefundFollowUps(req: Request, res: Response): Promise<void> {
+    if (String(req.headers['x-service-name'] || '') !== 'main-admin-service') {
+      throw new ForbiddenError('Refund follow-up access is restricted to the admin service');
+    }
+
+    const rawLimit = Number(req.query.limit);
+    const rawOffset = Number(req.query.offset);
+    const limit = Number.isFinite(rawLimit)
+      ? Math.min(Math.max(Math.floor(rawLimit), 1), 100)
+      : 20;
+    const offset = Number.isFinite(rawOffset) ? Math.max(Math.floor(rawOffset), 0) : 0;
+    const search = typeof req.query.q === 'string' ? req.query.q : undefined;
+    const rawPostedBy = req.query.postedBy;
+    let postedBy: 'customer' | 'team_member' | undefined;
+    if (typeof rawPostedBy === 'string') {
+      if (rawPostedBy !== 'customer' && rawPostedBy !== 'team_member') {
+        throw new BadRequestError('postedBy must be customer or team_member');
+      }
+      postedBy = rawPostedBy;
+    }
+    const result = await BookingService.listPendingRefundFollowUps({
+      search,
+      postedBy,
+      limit,
+      offset,
+    });
+
+    res.json({
+      success: true,
+      data: result.rows,
+      pagination: {
+        page: Math.floor(offset / limit) + 1,
+        limit,
+        total: result.total,
+        pages: Math.ceil(result.total / limit),
+      },
+    });
+  }
+
+  static async getOperationsSlotAvailability(req: Request, res: Response): Promise<void> {
+    if (String(req.headers['x-service-name'] || '') !== 'main-admin-service') {
+      throw new ForbiddenError('Operations booking access is restricted to the admin service');
+    }
+    return BookingController.getSlotAvailability(req as AuthenticatedRequest, res);
+  }
+
+  static async createOperationsBooking(req: Request, res: Response): Promise<void> {
+    if (String(req.headers['x-service-name'] || '') !== 'main-admin-service') {
+      throw new ForbiddenError('Operations booking access is restricted to the admin service');
+    }
+    const {
+      customerProfileId,
+      addressRef,
+      newAddress,
+      items,
+      scheduledDate,
+      scheduledTimeStart,
+      scheduledTimeEnd,
+      timeSlot,
+      razorpayPaymentId,
+      checkoutAttemptId,
+      createdByAdminId,
+    } = req.body || {};
+    const paymentId =
+      typeof razorpayPaymentId === 'string' ? razorpayPaymentId.trim() : '';
+    if (
+      typeof customerProfileId !== 'string' ||
+      !mongoose.isValidObjectId(customerProfileId) ||
+      Boolean(String(addressRef || '').trim()) === Boolean(newAddress) ||
+      !Array.isArray(items) ||
+      items.length === 0 ||
+      !scheduledDate ||
+      !scheduledTimeStart ||
+      !scheduledTimeEnd ||
+      (razorpayPaymentId != null && typeof razorpayPaymentId !== 'string') ||
+      typeof checkoutAttemptId !== 'string' ||
+      !/^[a-zA-Z0-9_-]{8,128}$/.test(checkoutAttemptId) ||
+      !['morning', 'midday', 'afternoon', 'evening'].includes(String(timeSlot))
+    ) {
+      throw new BadRequestError(
+        'A customer, services, and booking schedule are required',
+      );
+    }
+
+    const profile = await ProfileUtils.getByProfileId(
+      customerProfileId,
+      'uid role roles email phone savedAddresses homeLocation location',
+    );
+    const roles = [profile?.role, ...(Array.isArray(profile?.roles) ? profile.roles : [])]
+      .map((role) => String(role || '').trim().toLowerCase());
+    if (
+      !profile?.uid ||
+      !roles.some((role) => ['customer', 'poster', 'requester'].includes(role))
+    ) {
+      throw new BadRequestError('Selected customer profile is invalid');
+    }
+
+    const address = newAddress
+      ? resolveOneTimeOperationsAddress(newAddress)
+      : resolveOperationsAddress(profile, String(addressRef || ''));
+    if (!address) {
+      throw new BadRequestError(
+        newAddress
+          ? 'Enter a booking address and city'
+          : 'Select a complete saved location for this customer',
+      );
+    }
+
+    const bookingItems = items.map((item: any) => {
+      const skuSlug = String(item?.skuSlug || '').trim();
+      const categorySlug = String(item?.categorySlug || '').trim();
+      if (!skuSlug || !categorySlug) {
+        throw new BadRequestError('Each selected service must include a category and package');
+      }
+      return {
+        skuSlug,
+        categorySlug,
+        quantity: 1,
+        scheduledDate: String(scheduledDate),
+        scheduledTimeStart: String(scheduledTimeStart),
+        scheduledTimeEnd: String(scheduledTimeEnd),
+        timeSlot,
+      };
+    });
+    const categorySlugs = [...new Set(bookingItems.map((item) => item.categorySlug))];
+    const scopeGroups = await Promise.all(
+      categorySlugs.map(async (categorySlug) => [
+        normalizeOperationsScopeSlug(categorySlug),
+        await CatalogService.listSkuContent({ categorySlug }),
+      ] as const),
+    );
+    const skuContentByCategory = new Map(scopeGroups);
+    const bookingItemsWithScope = bookingItems.map((item) => {
+      const skuScope = skuContentByCategory
+        .get(normalizeOperationsScopeSlug(item.categorySlug))
+        ?.find(
+          (content) =>
+            normalizeOperationsScopeSlug(content.skuSlug) ===
+            normalizeOperationsScopeSlug(item.skuSlug),
+        );
+      const taskScope = buildOperationsBookingTaskScope(skuScope);
+      if (!skuScope || (!skuScope.includes?.length && !skuScope.excludes?.length)) {
+        logger.warn('Operations booking package scope is missing', {
+          categorySlug: item.categorySlug,
+          skuSlug: item.skuSlug,
+          contentFound: Boolean(skuScope),
+        });
+      }
+      return {
+        ...item,
+        ...(taskScope || {}),
+      };
+    });
+
+    const result = await BookingService.createBooking({
+      customerUid: String(profile.uid),
+      customerProfileId: new mongoose.Types.ObjectId(customerProfileId),
+      checkoutAttemptId,
+      items: bookingItemsWithScope,
+      address,
+      operationsCreated: true,
+      operationsCreatedBy: String(createdByAdminId || '').trim() || undefined,
+      scheduledDate: String(scheduledDate),
+      scheduledTimeStart: String(scheduledTimeStart),
+      scheduledTimeEnd: String(scheduledTimeEnd),
+      timeSlot,
+      fulfillmentType: 'scheduled',
+      ...(paymentId
+        ? {
+            capturedPayment: {
+              razorpayPaymentId: paymentId,
+              expectedCustomerEmail: profile.email ? String(profile.email) : undefined,
+              expectedCustomerPhone: profile.phone ? String(profile.phone) : undefined,
+              createdByAdminId: String(createdByAdminId || '').trim() || undefined,
+            },
+          }
+        : {}),
+    });
+
+    res.status(201).json({
+      success: true,
+      data: {
+        order: result.order,
+        items: result.items,
+        tasks: result.tasks,
+        escrow: result.escrow,
+        isPaymentPending: result.isPaymentPending,
+      },
+    });
+  }
+
+  static async linkOperationsBookingPayment(req: Request, res: Response): Promise<void> {
+    if (String(req.headers['x-service-name'] || '') !== 'main-admin-service') {
+      throw new ForbiddenError('Operations booking access is restricted to the admin service');
+    }
+    const paymentReference = String(
+      req.body?.paymentReference || req.body?.razorpayPaymentId || '',
+    ).trim();
+    const linkedByAdminId = String(req.body?.linkedByAdminId || '').trim();
+    if (!paymentReference || !linkedByAdminId) {
+      throw new BadRequestError('Payment reference and admin identity are required');
+    }
+
+    const result = await BookingService.linkOperationsBookingPayment({
+      orderId: String(req.params.orderId || ''),
+      paymentReference,
+      linkedByAdminId,
+    });
+    res.json({
+      success: true,
+      data: {
+        order: result.order,
+        tasks: result.tasks,
+      },
+    });
+  }
+
   static async createBooking(req: AuthenticatedRequest, res: Response): Promise<void> {
     const user = req.user;
     if (!user?.uid || !user.profileId) {
@@ -45,7 +376,7 @@ export class BookingController {
     ).trim();
 
     const hasItems = Array.isArray(items) && items.length > 0;
-    if ((!skuSlug && !hasItems) || !address?.line1 || !address?.city || !address?.pinCode) {
+    if ((!skuSlug && !hasItems) || !address?.line1 || !address?.city) {
       throw new BadRequestError('Service item(s) and full address are required');
     }
 

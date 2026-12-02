@@ -1,4 +1,5 @@
 import mongoose, { Schema, Document, Model, Types } from 'mongoose';
+import type { BookingRefundFollowUpStatus } from './BookingOrder';
 
 export interface IBookingItem extends Document {
   orderId: string;
@@ -14,6 +15,8 @@ export interface IBookingItem extends Document {
   status?: 'active' | 'cancelled';
   cancelledAt?: Date;
   cancellationReason?: string;
+  refundFollowUpStatus?: BookingRefundFollowUpStatus;
+  refundFollowUpError?: string;
   skuSnapshot?: {
     name: string;
     slug: string;
@@ -65,6 +68,11 @@ const BookingItemSchema = new Schema<IBookingItem>(
     },
     cancelledAt: Date,
     cancellationReason: String,
+    refundFollowUpStatus: {
+      type: String,
+      enum: ['not_required', 'initiated', 'pending_admin'],
+    },
+    refundFollowUpError: { type: String, trim: true },
     skuSnapshot: {
       name: String,
       slug: String,

@@ -243,6 +243,117 @@ export class PaymentClient {
     }
   }
 
+  static async createBookingEscrowFromCapturedPayment(params: {
+    taskId: string;
+    bookingOrderId: string;
+    posterUid: string;
+    amount: number;
+    taskAmount?: number;
+    taskCategory?: string;
+    metadata?: Record<string, unknown>;
+    razorpayPaymentId: string;
+    expectedCustomerEmail?: string;
+    expectedCustomerPhone?: string;
+  }): Promise<{ success: boolean; escrow?: any; payment?: any; order?: any; error?: string }> {
+    try {
+      if (!this.baseURL || !this.serviceAuthToken) {
+        this.initialize();
+      }
+
+      const response = await axios.post(
+        `${this.baseURL}/api/v1/escrow/create-booking-from-captured-payment`,
+        params,
+        {
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Service-Auth': this.serviceAuthToken,
+            'X-Service-Name': 'task-service',
+            'X-User-Id': params.posterUid,
+          },
+          timeout: 30000,
+        },
+      );
+      if (response.data?.success && response.data?.escrow) {
+        return {
+          success: true,
+          escrow: response.data.escrow,
+          payment: response.data.payment,
+          order: response.data.payment
+            ? {
+                id: response.data.payment.orderId,
+                amount: response.data.payment.amount,
+                currency: response.data.payment.currency,
+              }
+            : undefined,
+        };
+      }
+      return {
+        success: false,
+        error: response.data?.error || 'Failed to link captured payment',
+      };
+    } catch (error) {
+      if (axios.isAxiosError(error)) {
+        const ax = error as AxiosError<{ error?: string }>;
+        return {
+          success: false,
+          error: ax.response?.data?.error || ax.message,
+        };
+      }
+      return {
+        success: false,
+        error: error instanceof Error ? error.message : 'Failed to link captured payment',
+      };
+    }
+  }
+
+  static async verifyCapturedBookingPayment(params: {
+    bookingOrderId: string;
+    posterUid: string;
+    amount: number;
+    razorpayPaymentId: string;
+    expectedCustomerEmail?: string;
+    expectedCustomerPhone?: string;
+  }): Promise<{ success: boolean; payment?: any; error?: string }> {
+    try {
+      if (!this.baseURL || !this.serviceAuthToken) {
+        this.initialize();
+      }
+
+      const response = await axios.post(
+        `${this.baseURL}/api/v1/escrow/verify-captured-booking-payment`,
+        params,
+        {
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Service-Auth': this.serviceAuthToken,
+            'X-Service-Name': 'task-service',
+            'X-User-Id': params.posterUid,
+          },
+          timeout: 30000,
+        },
+      );
+      if (response.data?.success && response.data?.payment) {
+        return { success: true, payment: response.data.payment };
+      }
+      return {
+        success: false,
+        error: response.data?.error || 'Failed to verify captured payment',
+      };
+    } catch (error) {
+      if (axios.isAxiosError(error)) {
+        const ax = error as AxiosError<{ error?: string }>;
+        return {
+          success: false,
+          error: ax.response?.data?.error || ax.message,
+        };
+      }
+      return {
+        success: false,
+        error: error instanceof Error ? error.message : 'Failed to verify captured payment',
+      };
+    }
+  }
+
   /**
    * Link real materialized MongoDB task ID to a Book Now escrow in payment service (Postgres).
    */
@@ -293,6 +404,61 @@ export class PaymentClient {
       return {
         success: false,
         error: error instanceof Error ? error.message : 'Failed to link task to escrow',
+      };
+    }
+  }
+
+  static async linkExistingOperationsBookingEscrow(params: {
+    escrowId: string;
+    bookingOrderId: string;
+    posterUid: string;
+    amount: number;
+    taskId: string;
+    lineItemTaskIds?: Array<{ packageSlug?: string; taskId: string }>;
+  }): Promise<{ success: boolean; escrow?: any; error?: string }> {
+    try {
+      if (!this.baseURL || !this.serviceAuthToken) {
+        this.initialize();
+      }
+
+      const response = await axios.patch(
+        `${this.baseURL}/api/v1/escrow/${encodeURIComponent(params.escrowId)}/link-operations-booking`,
+        {
+          bookingOrderId: params.bookingOrderId,
+          posterUid: params.posterUid,
+          amount: params.amount,
+          taskId: params.taskId,
+          lineItemTaskIds: params.lineItemTaskIds,
+        },
+        {
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Service-Auth': this.serviceAuthToken,
+            'X-Service-Name': 'task-service',
+          },
+          timeout: 15000,
+        },
+      );
+
+      if (response.data.success) {
+        return { success: true, escrow: response.data.escrow };
+      }
+
+      return {
+        success: false,
+        error: response.data.error || 'Failed to link Payins escrow to booking',
+      };
+    } catch (error) {
+      if (axios.isAxiosError(error)) {
+        const ax = error as AxiosError<{ error?: string }>;
+        return {
+          success: false,
+          error: ax.response?.data?.error || ax.message,
+        };
+      }
+      return {
+        success: false,
+        error: error instanceof Error ? error.message : 'Failed to link Payins escrow to booking',
       };
     }
   }

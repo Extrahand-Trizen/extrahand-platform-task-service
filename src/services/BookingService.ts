@@ -1,7 +1,7 @@
 import crypto from 'crypto';
 import mongoose from 'mongoose';
 import Task, { type ITask } from '../models/Task';
-import BookingOrder from '../models/BookingOrder';
+import BookingOrder, { type BookingRefundFollowUpStatus } from '../models/BookingOrder';
 import { buildOriginalScheduleFields, buildRescheduleHistoryEntry } from '../models/rescheduleHistory';
 import BookingItem from '../models/BookingItem';
 import ServiceQuotation from '../models/ServiceQuotation';
@@ -39,6 +39,9 @@ import {
   type ResolvedBookNowLineSchedule,
 } from '../utils/bookNowScheduleResolution';
 import { applyTaskAreaToLocation } from '../utils/resolveTaskArea';
+import { formatPaymentCancellationError } from '../utils/paymentCancellationError';
+import { isBookNowScopeDescription } from '../utils/isBookNowScopeDescription';
+import { buildBookNowCatalogTaskDescription } from '../utils/operationsBookingTaskDescription';
 import { schedulePostCreateNotifications } from './taskPostCreateNotifications';
 import { BookNowAutoAssignService } from './BookNowAutoAssignService';
 import { HourlyHelperAvailabilityService } from './HourlyHelperAvailabilityService';
@@ -84,6 +87,7 @@ import {
   isHourlyBookingFromHints,
   resolveTaskStartForCancellationPolicy,
 } from './cancellation/cancellationContext';
+import { resolveCancellationRefundStatus } from '../utils/cancellationRefundStatus';
 import { config } from '../config/env';
 import {
   DAILY_LABOUR_ACTIVE,
@@ -108,6 +112,7 @@ import { locationAdjustedUnitPrice } from '../utils/skuPricing';
 import { NOTIFICATION_EVENT_KEYS } from '../constants/notifications';
 import { NotificationClient } from './NotificationClient';
 import { InAppNotificationClient } from '../clients/InAppNotificationClient';
+import { MainAdminNotificationClient } from '../clients/MainAdminNotificationClient';
 import {
   isRescheduleSlotTimeAllowed,
   resolveRescheduleEndTime,
@@ -117,6 +122,30 @@ import {
   isHourlySlotAllowedBySettings,
 } from '../utils/hourlySlotPolicy';
 
+const BOOK_NOW_CHECKOUT_RESERVATION_MS = 5 * 60 * 1000;
+
+function extractCancellationRefundAmount(result: unknown): string | undefined {
+  if (!result || typeof result !== 'object') return undefined;
+  const refund = (result as { refund?: unknown }).refund;
+  if (!refund || typeof refund !== 'object') return undefined;
+  const amount = (refund as { amount?: unknown }).amount;
+  return typeof amount === 'string' || typeof amount === 'number'
+    ? String(amount)
+    : undefined;
+}
+
+function extractCancellationRefundId(result: unknown): string | undefined {
+  if (!result || typeof result !== 'object') return undefined;
+  const refund = (result as { refund?: unknown }).refund;
+  if (!refund || typeof refund !== 'object') return undefined;
+  const refundRecord = refund as { amount?: unknown; refundAmount?: unknown; refundId?: unknown };
+  const amount = refundRecord.refundAmount ?? refundRecord.amount;
+  if (amount != null && Number.isFinite(Number(amount)) && Number(amount) <= 0) {
+    return undefined;
+  }
+  const refundId = String(refundRecord.refundId || '').trim();
+  return refundId || undefined;
+}
 
 export type BookingAddress = {
   label?: string;
@@ -125,7 +154,7 @@ export type BookingAddress = {
   area?: string;
   city: string;
   state?: string;
-  pinCode: string;
+  pinCode?: string;
   coordinates?: [number, number];
 };
 
@@ -236,6 +265,8 @@ export type BookingLineInput = {
   unitPrice?: number;
   lineTotal?: number;
   taskDescription?: string;
+  serviceIncludes?: string[];
+  serviceNotIncludes?: string[];
   images?: string[];
   scheduledDate?: string;
   scheduledTimeStart?: string;
@@ -294,6 +325,8 @@ type ResolvedLine = {
   title: string;
   snapshotName: string;
   taskDescription?: string;
+  serviceIncludes?: string[];
+  serviceNotIncludes?: string[];
   images?: string[];
   schedule?: ResolvedBookNowLineSchedule;
   serviceFlowType?: ServiceFlowType;
@@ -318,6 +351,8 @@ type PendingBookingLine = {
   title: string;
   snapshotName: string;
   taskDescription?: string;
+  serviceIncludes?: string[];
+  serviceNotIncludes?: string[];
   images?: string[];
   scheduledDate?: string;
   scheduledTimeStart?: string;
@@ -588,6 +623,8 @@ function serializePendingLine(line: ResolvedLine): PendingBookingLine {
     title: line.title,
     snapshotName: line.snapshotName,
     taskDescription: line.taskDescription,
+    serviceIncludes: line.serviceIncludes,
+    serviceNotIncludes: line.serviceNotIncludes,
     images: Array.isArray(line.images) ? line.images.filter(Boolean) : undefined,
     skuId: line.skuId ? String(line.skuId) : undefined,
     variantId: line.variantId ? String(line.variantId) : undefined,
@@ -628,6 +665,8 @@ function deserializePendingLine(line: PendingBookingLine): ResolvedLine {
     title: line.title,
     snapshotName: line.snapshotName,
     taskDescription: line.taskDescription,
+    serviceIncludes: line.serviceIncludes,
+    serviceNotIncludes: line.serviceNotIncludes,
     images: Array.isArray(line.images) ? line.images.filter(Boolean) : undefined,
     schedule: schedule ?? undefined,
     serviceFlowType: line.serviceFlowType,
@@ -676,6 +715,143 @@ function orderScheduleFromLine(line: ResolvedLine | undefined) {
 }
 
 export class BookingService {
+  static async listPendingRefundFollowUps(params: {
+    search?: string;
+    postedBy?: 'customer' | 'team_member';
+    limit: number;
+    offset: number;
+  }): Promise<{ rows: Array<Record<string, unknown>>; total: number }> {
+    const search = params.search?.trim();
+    const searchRegex = search
+      ? new RegExp(search.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i')
+      : undefined;
+    const itemFilter: Record<string, unknown> = {
+      refundFollowUpStatus: 'pending_admin',
+    };
+    const pendingItemOrderIds = await BookingItem.distinct('orderId', {
+      refundFollowUpStatus: 'pending_admin',
+    });
+    const creatorFilter =
+      params.postedBy === 'team_member'
+        ? { operationsCreated: true }
+        : params.postedBy === 'customer'
+          ? { operationsCreated: { $ne: true } }
+          : {};
+    const matchingItemOrderIds = params.postedBy
+      ? await BookingOrder.distinct('orderId', {
+          orderId: { $in: pendingItemOrderIds },
+          ...creatorFilter,
+        })
+      : pendingItemOrderIds;
+    if (params.postedBy) {
+      itemFilter.orderId = { $in: matchingItemOrderIds };
+    }
+    if (searchRegex) {
+      const customerOrderIds = await BookingOrder.distinct('orderId', {
+        orderId: { $in: matchingItemOrderIds },
+        customerUid: searchRegex,
+      });
+      itemFilter.$or = [
+        { orderId: searchRegex },
+        { orderId: { $in: customerOrderIds } },
+        { 'skuSnapshot.name': searchRegex },
+        { 'skuSnapshot.slug': searchRegex },
+        { refundFollowUpError: searchRegex },
+      ];
+    }
+
+    const orderFilter: Record<string, unknown> = {
+      refundFollowUpStatus: 'pending_admin',
+      ...creatorFilter,
+      ...(pendingItemOrderIds.length > 0
+        ? { orderId: { $nin: pendingItemOrderIds } }
+        : {}),
+    };
+    if (searchRegex) {
+      orderFilter.$or = [
+        { orderId: searchRegex },
+        { customerUid: searchRegex },
+        { serviceType: searchRegex },
+        { refundFollowUpError: searchRegex },
+      ];
+    }
+
+    const fetchLimit = params.offset + params.limit;
+    const [items, itemTotal, orders, orderTotal] = await Promise.all([
+      BookingItem.find(itemFilter)
+        .sort({ updatedAt: -1, _id: -1 })
+        .limit(fetchLimit)
+        .lean(),
+      BookingItem.countDocuments(itemFilter),
+      BookingOrder.find(orderFilter)
+        .sort({ updatedAt: -1, _id: -1 })
+        .limit(fetchLimit)
+        .lean(),
+      BookingOrder.countDocuments(orderFilter),
+    ]);
+
+    const itemOrderIds = [...new Set(items.map((item) => item.orderId))];
+    const taskIds = items.flatMap((item) => (item.taskId ? [item.taskId] : []));
+    const [relatedOrders, tasks] = await Promise.all([
+      BookingOrder.find({ orderId: { $in: itemOrderIds } })
+        .select(
+          'orderId customerUid total serviceType bookingKind operationsCreated operationsCreatedBy refundFollowUpError',
+        )
+        .lean(),
+      Task.find({ _id: { $in: taskIds } })
+        .select('_id title')
+        .lean(),
+    ]);
+    const orderById = new Map(relatedOrders.map((order) => [order.orderId, order]));
+    const taskById = new Map(tasks.map((task) => [String(task._id), task.title]));
+
+    const rows = [
+      ...items.map((item) => {
+        const order = orderById.get(item.orderId);
+        const taskId = item.taskId ? String(item.taskId) : undefined;
+        const occurredAt = item.cancelledAt || item.updatedAt || item.createdAt;
+        return {
+          id: String(item._id),
+          bookingOrderId: item.orderId,
+          bookingItemId: String(item._id),
+          taskId,
+          taskTitle: taskId ? taskById.get(taskId) : undefined,
+          customerUid: order?.customerUid,
+          postedBy: order?.operationsCreated ? 'team_member' : 'customer',
+          teamMemberId: order?.operationsCreatedBy,
+          serviceName: item.skuSnapshot?.name || item.skuSnapshot?.slug || 'Book Now service',
+          serviceAmount: item.lineTotal,
+          refundError: item.refundFollowUpError || order?.refundFollowUpError,
+          occurredAt: occurredAt?.toISOString(),
+          updatedAt: item.updatedAt?.toISOString(),
+        };
+      }),
+      ...orders.map((order) => ({
+        id: `order:${order.orderId}`,
+        bookingOrderId: order.orderId,
+        customerUid: order.customerUid,
+        postedBy: order.operationsCreated ? 'team_member' : 'customer',
+        teamMemberId: order.operationsCreatedBy,
+        serviceName: order.serviceType || order.bookingKind || 'Booking',
+        serviceAmount: order.total,
+        refundError: order.refundFollowUpError,
+        occurredAt: order.cancelledAt?.toISOString() || order.updatedAt?.toISOString(),
+        updatedAt: order.updatedAt?.toISOString(),
+      })),
+    ];
+
+    rows.sort(
+      (left, right) =>
+        new Date(String(right.updatedAt || right.occurredAt || 0)).getTime() -
+        new Date(String(left.updatedAt || left.occurredAt || 0)).getTime(),
+    );
+
+    return {
+      rows: rows.slice(params.offset, params.offset + params.limit),
+      total: itemTotal + orderTotal,
+    };
+  }
+
   static async getFirstBookingEligibleCustomerUids(uids: string[]): Promise<string[]> {
     const normalizedUids = Array.from(
       new Set(
@@ -1040,6 +1216,14 @@ export class BookingService {
     preferredHelperGender?: 'any' | 'male' | 'female' | string;
     serviceRecipient?: BookingServiceRecipient | unknown;
     preferredPartnerUid?: string;
+    operationsCreated?: boolean;
+    operationsCreatedBy?: string;
+    capturedPayment?: {
+      razorpayPaymentId: string;
+      expectedCustomerEmail?: string;
+      expectedCustomerPhone?: string;
+      createdByAdminId?: string;
+    };
   }) {
     const {
       customerUid,
@@ -1068,6 +1252,9 @@ export class BookingService {
           .update(JSON.stringify({ ...params, customerProfileId: String(customerProfileId) }))
           .digest('hex')
       : undefined;
+    const existingAttemptOrderPromise = checkoutAttemptId
+      ? BookingOrder.findOne({ customerUid, checkoutAttemptId }).exec()
+      : Promise.resolve(null);
 
     const preferredPartnerUid = String(params.preferredPartnerUid || '').trim() || undefined;
 
@@ -1212,6 +1399,55 @@ export class BookingService {
 
     const { lines: locationPricedLines } = await this.applyLocationPricesToClientLines(normalizedRawLines, address);
     const resolvedLines = await Promise.all(locationPricedLines.map((line) => this.resolveLine(line, address)));
+    if (params.operationsCreated) {
+      resolvedLines.forEach((line, index) => {
+        const sourceLine = normalizedRawLines[index];
+        line.serviceIncludes = sourceLine.serviceIncludes?.map((item) => item.trim()).filter(Boolean);
+        line.serviceNotIncludes = sourceLine.serviceNotIncludes?.map((item) => item.trim()).filter(Boolean);
+      });
+    } else {
+      await Promise.all(
+        resolvedLines.map(async (line) => {
+          if (
+            !line.categorySlug ||
+            line.categorySlug.toLowerCase() === 'daily-labour' ||
+            line.categorySlug.toLowerCase() === HOURLY_HELPER_CATEGORY_SLUG ||
+            isConsultationOrProjectLine(line)
+          ) {
+            return;
+          }
+
+          let catalogContent;
+          try {
+            catalogContent = await CatalogService.getSkuContent(
+              line.packageSlug,
+              line.categorySlug,
+              customerUid,
+            );
+          } catch (error) {
+            if (error instanceof NotFoundError) return;
+            throw error;
+          }
+
+          const includes = (catalogContent.includes || []).map((item) => item.trim()).filter(Boolean);
+          const excludes = (catalogContent.excludes || []).map((item) => item.trim()).filter(Boolean);
+          if (includes.length > 0 || excludes.length > 0) {
+            line.serviceIncludes = includes;
+            line.serviceNotIncludes = excludes;
+          }
+
+          line.taskDescription = buildBookNowCatalogTaskDescription({
+            longDescription: catalogContent.longDescription,
+            shortDescription: catalogContent.shortDescription,
+            includes,
+            excludes,
+            quantity: line.quantity,
+            serviceName: line.title,
+            fallbackDescription: line.taskDescription,
+          });
+        }),
+      );
+    }
 
     assertHourlySingleVisitCheckout({
       lines: resolvedLines,
@@ -1420,6 +1656,7 @@ export class BookingService {
         )
       : Promise.resolve();
     const slotAvailabilityPromise = (async () => {
+      const existingAttemptOrder = await existingAttemptOrderPromise;
       if (skipSlotChecks) return;
 
       if (isHourlyOrder) {
@@ -1453,6 +1690,8 @@ export class BookingService {
                 scheduledTimeStart: line.schedule.scheduledTimeStart,
                 durationMinutes: line.schedule.durationMinutes,
                 availabilityMode: 'hourly',
+                reserveCheckoutSlot: true,
+                excludeOrderId: existingAttemptOrder?.orderId,
                 area: resolveHourlyBookingAreaForCapacity(address),
                 lat: Array.isArray(address.coordinates) ? address.coordinates[1] : undefined,
                 lng: Array.isArray(address.coordinates) ? address.coordinates[0] : undefined,
@@ -1488,6 +1727,8 @@ export class BookingService {
               timeSlot: slotCheck.timeSlot,
               durationMinutes: slotCheck.durationMinutes,
               availabilityMode: 'standard',
+              reserveCheckoutSlot: true,
+              excludeOrderId: existingAttemptOrder?.orderId,
               area: resolveBookingAreaForCapacity(address),
               lat: Array.isArray(address.coordinates) ? address.coordinates[1] : undefined,
               lng: Array.isArray(address.coordinates) ? address.coordinates[0] : undefined,
@@ -1536,10 +1777,6 @@ export class BookingService {
 
           return pricingResult.totals;
         })();
-    const existingAttemptOrderPromise = checkoutAttemptId
-      ? BookingOrder.findOne({ customerUid, checkoutAttemptId }).exec()
-      : Promise.resolve(null);
-
     await Promise.all([
       locationAvailabilityPromise,
       slotAvailabilityPromise,
@@ -1558,6 +1795,21 @@ export class BookingService {
       throw new ConflictError('Checkout attempt was already used for a different booking');
     }
     const candidateOrderId = existingAttemptOrder?.orderId || crypto.randomUUID();
+    if (params.capturedPayment) {
+      const paymentVerification = await PaymentClient.verifyCapturedBookingPayment({
+        bookingOrderId: candidateOrderId,
+        posterUid: customerUid,
+        amount: pricing.total,
+        razorpayPaymentId: params.capturedPayment.razorpayPaymentId,
+        expectedCustomerEmail: params.capturedPayment.expectedCustomerEmail,
+        expectedCustomerPhone: params.capturedPayment.expectedCustomerPhone,
+      });
+      if (!paymentVerification.success) {
+        throw new BadRequestError(
+          paymentVerification.error || 'Captured payment could not be verified',
+        );
+      }
+    }
     const primaryScheduleLine = resolvedLinesWithSchedule[0];
     const orderSchedule = orderScheduleFromLine(primaryScheduleLine);
 
@@ -1568,7 +1820,21 @@ export class BookingService {
           orderId: candidateOrderId,
           customerUid,
           customerProfileId,
+          operationsCreated: Boolean(params.operationsCreated || params.capturedPayment),
+          ...(params.operationsCreatedBy || params.capturedPayment?.createdByAdminId
+            ? {
+                operationsCreatedBy:
+                  params.operationsCreatedBy || params.capturedPayment?.createdByAdminId,
+              }
+            : {}),
           ...(checkoutAttemptId ? { checkoutAttemptId, checkoutRequestFingerprint } : {}),
+          ...(!params.operationsCreated && !params.capturedPayment
+            ? {
+                checkoutReservationExpiresAt: new Date(
+                  Date.now() + BOOK_NOW_CHECKOUT_RESERVATION_MS,
+                ),
+              }
+            : {}),
           status: 'awaiting_payment',
           address,
           ...(fulfillmentType ? { fulfillmentType } : {}),
@@ -1665,10 +1931,9 @@ export class BookingService {
         : 0;
       const normalizedCouponCode = String(couponCode || '').trim().toUpperCase() || undefined;
 
-      const escrowResult = await PaymentClient.createBookingEscrow({
+      const bookingEscrowParams = {
         taskId: placeholderTaskId,
         bookingOrderId: orderId,
-        idempotencyKey: `booknow_${orderId}`,
         posterUid: customerUid,
         amount: pricing.total,
         taskAmount: pricing.subtotal,
@@ -1677,6 +1942,12 @@ export class BookingService {
         metadata: {
           bookingOrderId: orderId,
           bookingMode: 'book_now',
+          ...(params.operationsCreatedBy || params.capturedPayment?.createdByAdminId
+            ? {
+                operationsCreatedBy:
+                  params.operationsCreatedBy || params.capturedPayment?.createdByAdminId,
+              }
+            : {}),
           ...(fulfillmentType ? { fulfillmentType } : {}),
           ...(isHourlyOrder ? { hourlyHelper: true } : {}),
           serviceFlowType: normalizedOrderServiceFlowType,
@@ -1743,23 +2014,42 @@ export class BookingService {
             durationMinutes: line.schedule?.durationMinutes ?? line.durationMinutes,
           })),
         },
-      });
+      };
+      const isUnpaidOperationsBooking = Boolean(
+        params.operationsCreated && !params.capturedPayment,
+      );
+      const escrowResult = isUnpaidOperationsBooking
+        ? null
+        : params.capturedPayment
+          ? await PaymentClient.createBookingEscrowFromCapturedPayment({
+              ...bookingEscrowParams,
+              razorpayPaymentId: params.capturedPayment.razorpayPaymentId,
+              expectedCustomerEmail: params.capturedPayment.expectedCustomerEmail,
+              expectedCustomerPhone: params.capturedPayment.expectedCustomerPhone,
+            })
+          : await PaymentClient.createBookingEscrow({
+              ...bookingEscrowParams,
+              idempotencyKey: `booknow_${orderId}`,
+            });
 
-      if (!escrowResult.success || !escrowResult.order?.id) {
+      if (escrowResult && (!escrowResult.success || !escrowResult.order?.id)) {
         throw new BadRequestError(escrowResult.error || 'Failed to create payment');
       }
 
-      if (!escrowResult.escrow?.escrowId) {
+      if (escrowResult && !escrowResult.escrow?.escrowId) {
         throw new BadRequestError(
           'Payment escrow was not saved. Please retry — ensure the payment service is connected to Postgres.',
         );
       }
 
-      order.paymentEscrowId = escrowResult.escrow.escrowId;
-      order.razorpayOrderId = escrowResult.order.id || escrowResult.escrow?.razorpayOrderId;
+      if (escrowResult?.escrow?.escrowId) {
+        order.paymentEscrowId = escrowResult.escrow.escrowId;
+        order.razorpayOrderId =
+          escrowResult.order?.id || escrowResult.escrow.razorpayOrderId;
+      }
 
       const escrowMeta =
-        escrowResult.escrow?.metadata && typeof escrowResult.escrow.metadata === 'object'
+        escrowResult?.escrow?.metadata && typeof escrowResult.escrow.metadata === 'object'
           ? (escrowResult.escrow.metadata as Record<string, unknown>)
           : {};
       if (escrowMeta.couponCode) {
@@ -1798,13 +2088,25 @@ export class BookingService {
         }
       }
 
+      if (!params.operationsCreated && !params.capturedPayment && order.status === 'awaiting_payment') {
+        order.checkoutReservationExpiresAt = new Date(
+          Date.now() + BOOK_NOW_CHECKOUT_RESERVATION_MS,
+        );
+      }
       await order.save();
 
       const isFreeBooking = order.total === 0 || (finalPayableRaw != null && finalPayableRaw === 0);
+      const isCapturedOperationsBooking = Boolean(params.capturedPayment);
       let materializedTasks: InstanceType<typeof Task>[] = [];
 
-      if (isFreeBooking) {
-        order.paidAt = new Date();
+      if (isFreeBooking || isCapturedOperationsBooking || isUnpaidOperationsBooking) {
+        if (isCapturedOperationsBooking) {
+          order.status = 'payment_processing';
+          await order.save();
+        }
+        if (!isUnpaidOperationsBooking) {
+          order.paidAt = new Date();
+        }
         materializedTasks = await this.materializeBookingTasks(order);
         const autoAssigned =
           materializedTasks.length > 0 &&
@@ -1813,7 +2115,7 @@ export class BookingService {
         await order.save();
 
         const primaryTaskId = materializedTasks[0] ? String(materializedTasks[0]._id) : undefined;
-        if (escrowResult.escrow?.escrowId && primaryTaskId) {
+        if (escrowResult?.escrow?.escrowId && primaryTaskId) {
           try {
             const lineItems = await BookingItem.find({ orderId }).select('taskId skuSnapshot').lean();
             await PaymentClient.linkTaskToBookingEscrow({
@@ -1836,7 +2138,7 @@ export class BookingService {
           }
         }
 
-        if (autoAssigned && escrowResult.escrow?.escrowId && materializedTasks[0]?.assigneeUid) {
+        if (autoAssigned && escrowResult?.escrow?.escrowId && materializedTasks[0]?.assigneeUid) {
           try {
             await PaymentClient.attachPerformerToEscrow({
               escrowId: escrowResult.escrow.escrowId,
@@ -1851,7 +2153,13 @@ export class BookingService {
           }
         }
 
-        logger.info('Book Now 100% free booking directly confirmed and placed', {
+        logger.info(
+          isCapturedOperationsBooking
+            ? 'Operations Book Now booking paid and tasks materialized'
+            : isUnpaidOperationsBooking
+              ? 'Operations Book Now booking created unpaid and tasks materialized'
+              : 'Book Now 100% free booking directly confirmed and placed',
+          {
           orderId,
           customerUid,
           total: order.total,
@@ -1859,8 +2167,9 @@ export class BookingService {
           itemCount: resolvedLinesWithSchedule.length,
           serviceCount,
           taskCount: materializedTasks.length,
-          status: order.status,
-        });
+            status: order.status,
+          },
+        );
       } else {
         logger.info('Book Now booking checkout created (tasks deferred until payment)', {
           orderId,
@@ -1874,7 +2183,7 @@ export class BookingService {
       }
 
       const rawOrder =
-        escrowResult.order && typeof escrowResult.order === 'object'
+        escrowResult?.order && typeof escrowResult.order === 'object'
           ? (escrowResult.order as Record<string, unknown>)
           : null;
       const razorpayOrder = rawOrder
@@ -1888,9 +2197,14 @@ export class BookingService {
               ? { paymentEnvironment: rawOrder.paymentEnvironment }
               : {}),
           }
-        : escrowResult.order;
+        : escrowResult?.order;
 
-      if (!isFreeBooking && (!razorpayOrder || typeof (razorpayOrder as { keyId?: string }).keyId !== 'string')) {
+      if (
+        !isFreeBooking &&
+        !isCapturedOperationsBooking &&
+        !isUnpaidOperationsBooking &&
+        (!razorpayOrder || typeof (razorpayOrder as { keyId?: string }).keyId !== 'string')
+      ) {
         logger.warn('Book Now razorpayOrder missing keyId — client may use divergent checkout key', {
           orderId,
           razorpayOrderId: (razorpayOrder as { id?: string } | null)?.id,
@@ -1903,9 +2217,11 @@ export class BookingService {
         items: createdItems,
         task: materializedTasks[0] || null,
         tasks: materializedTasks,
-        escrow: escrowResult.escrow,
-        razorpayOrder,
+        escrow: escrowResult?.escrow,
+        razorpayOrder:
+          isCapturedOperationsBooking || isUnpaidOperationsBooking ? null : razorpayOrder,
         isFree: isFreeBooking,
+        isPaymentPending: isUnpaidOperationsBooking,
       };
     } catch (error) {
       logger.error('Book Now checkout remains persisted for idempotent recovery', {
@@ -2495,14 +2811,17 @@ export class BookingService {
           continue;
         }
       }
-      const description = [
-        line.taskDescription?.trim(),
-        order.bookingNotes?.trim() && order.bookingNotes.trim() !== line.taskDescription?.trim()
-          ? `Customer notes:\n${order.bookingNotes.trim()}`
-          : null,
-      ]
+      const bookingNotes = order.bookingNotes?.trim();
+      const customerNotes =
+        bookingNotes &&
+        bookingNotes !== line.taskDescription?.trim() &&
+        !isBookNowScopeDescription(bookingNotes)
+          ? `Customer notes:\n${bookingNotes}`
+          : null;
+      const description = [line.taskDescription?.trim(), customerNotes]
         .filter(Boolean)
-        .join('\n\n') || `Book Now: ${line.title}. Address: ${address.line1}, ${address.city} ${address.pinCode}.`;
+        .join('\n\n') ||
+        `Book Now: ${line.title}. Address: ${address.line1}, ${address.city}${address.pinCode ? ` ${address.pinCode}` : ''}.`;
       const partnerCategoryId = line.partnerCategoryId || resolvePartnerCategoryId(
         line.categorySlug ||
         (String(line.serviceType || order.serviceType || '').trim().toLowerCase() === 'painting'
@@ -2515,6 +2834,12 @@ export class BookingService {
           : {
               title: line.title,
               description,
+              ...(line.serviceIncludes?.length
+                ? { serviceIncludes: line.serviceIncludes }
+                : {}),
+              ...(line.serviceNotIncludes?.length
+                ? { serviceNotIncludes: line.serviceNotIncludes }
+                : {}),
               category: partnerCategoryId || normalizeBookNowTaskCategory(line.taskCategory),
               categorySlug:
                 line.categorySlug ||
@@ -2554,8 +2879,17 @@ export class BookingService {
               negotiationStatus: 'closed' as const,
               recurring: { enabled: false },
               bookingSource: 'book_now' as const,
+              ...(order.operationsCreated
+                ? {
+                    operationsCreated: true,
+                    operationsPaymentStatus:
+                      order.paymentEscrowId || order.paidAt ? ('paid' as const) : ('pending' as const),
+                    isTeamPosted: false,
+                  }
+                : {}),
               bookingOrderId: order.orderId,
               ...(item?._id ? { bookingItemId: String(item._id) } : {}),
+              bookingQuantity: Math.max(1, Math.floor(line.quantity || 1)),
               assignmentStatus: 'pending' as const,
               ...(order.preferredHelperGender
                 ? { preferredHelperGender: order.preferredHelperGender }
@@ -2738,6 +3072,162 @@ export class BookingService {
 
   static async abandonUnpaidBooking(orderId: string, customerUid: string) {
     return abandonUnpaidBookingOrder(orderId, customerUid);
+  }
+
+  static async linkOperationsBookingPayment(params: {
+    orderId: string;
+    paymentReference: string;
+    linkedByAdminId: string;
+  }) {
+    const orderId = String(params.orderId || '').trim();
+    const paymentReference = String(params.paymentReference || '').trim();
+    if (!orderId || !paymentReference) {
+      throw new BadRequestError('Booking order and payment reference are required');
+    }
+    if (!paymentReference.startsWith('pay_') && !paymentReference.startsWith('escrow_')) {
+      throw new BadRequestError('Enter a Razorpay payment ID (pay_...) or Payins escrow ID (escrow_...)');
+    }
+
+    const order = await BookingOrder.findOne({ orderId }).exec();
+    if (!order) throw new NotFoundError('Booking order not found');
+    if (!order.operationsCreated) {
+      throw new BadRequestError('Payment can only be linked to operations-created bookings');
+    }
+    if (order.status === 'cancelled' || order.status === 'refunded') {
+      throw new BadRequestError('Payment cannot be linked to a cancelled or refunded booking');
+    }
+
+    const tasks = await Task.find({ bookingOrderId: order.orderId }).sort({ createdAt: 1 }).exec();
+    if (!tasks.length) {
+      throw new BadRequestError('No service tasks were found for this booking');
+    }
+    const bookingItems = await BookingItem.find({ orderId: order.orderId })
+      .select('taskId skuSnapshot')
+      .lean();
+    const lineItemTaskIds = bookingItems
+      .filter((item) => item.taskId)
+      .map((item) => ({
+        packageSlug: item.skuSnapshot?.slug,
+        taskId: String(item.taskId),
+      }));
+    let escrowResult: {
+      success: boolean;
+      escrow?: Record<string, any>;
+      order?: { id?: string };
+      error?: string;
+    };
+
+    if (paymentReference.startsWith('escrow_')) {
+      const linkedEscrow = await PaymentClient.linkExistingOperationsBookingEscrow({
+        escrowId: paymentReference,
+        taskId: String(tasks[0]._id),
+        bookingOrderId: order.orderId,
+        posterUid: order.customerUid,
+        amount: Number(order.total),
+        lineItemTaskIds,
+      });
+      escrowResult = {
+        success: linkedEscrow.success,
+        escrow: linkedEscrow.escrow,
+        order: { id: linkedEscrow.escrow?.razorpayOrderId },
+        error: linkedEscrow.error,
+      };
+    } else {
+      const profile = await ProfileUtils.getByProfileId(order.customerProfileId, 'email phone');
+      if (!profile) {
+        throw new BadRequestError('Could not load the customer profile to verify payment');
+      }
+
+      const verification = await PaymentClient.verifyCapturedBookingPayment({
+        bookingOrderId: order.orderId,
+        posterUid: order.customerUid,
+        amount: Number(order.total),
+        razorpayPaymentId: paymentReference,
+        expectedCustomerEmail: profile.email ? String(profile.email) : undefined,
+        expectedCustomerPhone: profile.phone ? String(profile.phone) : undefined,
+      });
+      if (!verification.success) {
+        throw new BadRequestError(
+          verification.error || 'Captured payment could not be verified',
+        );
+      }
+
+      escrowResult = await PaymentClient.createBookingEscrowFromCapturedPayment({
+        taskId: String(tasks[0]._id),
+        bookingOrderId: order.orderId,
+        posterUid: order.customerUid,
+        amount: Number(order.total),
+        taskAmount: Number(order.subtotal),
+        taskCategory: String(tasks[0].category || ''),
+        metadata: {
+          bookingOrderId: order.orderId,
+          bookingMode: 'book_now',
+          taskTitle:
+            tasks.length === 1 ? tasks[0].title : `Book Now (${tasks.length} services)`,
+          operationsCreated: true,
+          operationsCreatedBy: order.operationsCreatedBy || params.linkedByAdminId,
+          operationsPaymentLinkedBy: params.linkedByAdminId,
+          itemCount: tasks.length,
+          skuSlugs: bookingItems
+            .map((item) => item.skuSnapshot?.slug)
+            .filter((slug): slug is string => Boolean(slug)),
+        },
+        razorpayPaymentId: paymentReference,
+        expectedCustomerEmail: profile.email ? String(profile.email) : undefined,
+        expectedCustomerPhone: profile.phone ? String(profile.phone) : undefined,
+      });
+    }
+    if (!escrowResult.success || !escrowResult.escrow?.escrowId) {
+      throw new BadRequestError(
+        escrowResult.error || 'Failed to link captured payment to this booking',
+      );
+    }
+
+    const primaryTask = tasks[0];
+    if (paymentReference.startsWith('pay_')) {
+      const linkResult = await PaymentClient.linkTaskToBookingEscrow({
+        escrowId: escrowResult.escrow.escrowId,
+        taskId: String(primaryTask._id),
+        bookingOrderId: order.orderId,
+        lineItemTaskIds,
+      });
+      if (!linkResult.success) {
+        throw new BadRequestError(
+          linkResult.error || 'Payment was captured but could not be linked to the booking tasks',
+        );
+      }
+    }
+
+    order.paymentEscrowId = escrowResult.escrow.escrowId;
+    order.razorpayOrderId =
+      escrowResult.order?.id || escrowResult.escrow.razorpayOrderId;
+    order.paidAt = order.paidAt || new Date();
+    await order.save();
+
+    await Task.updateMany(
+      { bookingOrderId: order.orderId, operationsCreated: true },
+      { $set: { operationsPaymentStatus: 'paid' } },
+    );
+
+    if (primaryTask.assigneeUid) {
+      const attachResult = await PaymentClient.attachPerformerToEscrow({
+        escrowId: escrowResult.escrow.escrowId,
+        performerUid: primaryTask.assigneeUid,
+      });
+      if (!attachResult.success) {
+        logger.warn('Operations booking payment linked but assigned performer could not be attached', {
+          orderId: order.orderId,
+          escrowId: escrowResult.escrow.escrowId,
+          error: attachResult.error,
+        });
+      }
+    }
+
+    return {
+      order,
+      escrow: escrowResult.escrow,
+      tasks: await Task.find({ bookingOrderId: order.orderId }).exec(),
+    };
   }
 
   static async getSlotAvailability(
@@ -3881,6 +4371,11 @@ export class BookingService {
 
     const cancelReason =
       reason || evaluation.reason || 'Multi-day project cancelled by customer';
+    let paymentCancellationResult: unknown = null;
+    let refundFollowUpStatus: BookingRefundFollowUpStatus = order.paidAt
+      ? 'initiated'
+      : 'not_required';
+    let refundFollowUpError: string | undefined;
 
     if (order.paidAt) {
       const payResult = await PaymentClient.cancelHourlyWithSettlement({
@@ -3896,11 +4391,18 @@ export class BookingService {
           : null,
         settlement: evaluation.settlement,
       });
+      paymentCancellationResult = payResult;
       if (!payResult.success) {
-        throw new BadRequestError(
-          payResult.error || 'Failed to settle project cancellation payment',
-          'PROJECT_SETTLEMENT_FAILED',
+        refundFollowUpStatus = 'pending_admin';
+        refundFollowUpError = formatPaymentCancellationError(
+          payResult.error,
+          'Failed to settle project cancellation payment',
         );
+        logger.error('Project cancellation proceeding with refund pending admin review', {
+          orderId,
+          taskId: String(primaryTask._id),
+          error: refundFollowUpError,
+        });
       }
     }
 
@@ -3909,6 +4411,12 @@ export class BookingService {
       task.status = 'cancelled';
       task.cancelledAt = cancelledAt;
       task.cancellationReason = cancelReason;
+      task.cancellationRefundStatus = resolveCancellationRefundStatus(
+        paymentCancellationResult,
+        order.paidAt ? evaluation.settlement.refundAmountPaise : 0,
+        refundFollowUpStatus,
+      );
+      task.cancellationRefundId = extractCancellationRefundId(paymentCancellationResult);
       if (task.projectExecution) {
         const pe = task.projectExecution as {
           status?: string;
@@ -3938,12 +4446,19 @@ export class BookingService {
       item.status = 'cancelled';
       item.cancelledAt = cancelledAt;
       item.cancellationReason = cancelReason;
+      item.refundFollowUpStatus = refundFollowUpStatus;
+      item.refundFollowUpError = refundFollowUpError;
       await item.save();
     }
 
-    order.status = order.paidAt ? 'refunded' : 'cancelled';
+    order.status =
+      order.paidAt && refundFollowUpStatus !== 'pending_admin'
+        ? 'refunded'
+        : 'cancelled';
     order.cancelledAt = cancelledAt;
     order.cancellationReason = cancelReason;
+    order.refundFollowUpStatus = refundFollowUpStatus;
+    order.refundFollowUpError = refundFollowUpError;
     await order.save();
 
     void BookingService.notifyCustomerOnBookingCancelled({
@@ -3952,6 +4467,18 @@ export class BookingService {
       taskId: primaryTask ? String(primaryTask._id) : undefined,
       taskTitle: primaryTask?.title || 'Project Booking',
       isPaidOrRefund: Boolean(order.paidAt),
+    });
+    await BookingService.notifyOperationsOnBookingCancelled({
+      orderId,
+      taskId: String(primaryTask._id),
+      taskTitle: primaryTask.title || 'Project Booking',
+      customerUid,
+      cancellationReason: cancelReason,
+      refundFollowUpStatus,
+      refundAmount:
+        extractCancellationRefundAmount(paymentCancellationResult) ||
+        (evaluation.settlement.refundAmountPaise / 100).toFixed(2),
+      refundError: refundFollowUpError,
     });
 
     logger.info('Project booking cancelled', {
@@ -3967,6 +4494,7 @@ export class BookingService {
       order,
       items,
       projectCancellation: evaluation,
+      refundPending: refundFollowUpStatus === 'pending_admin',
     };
   }
 
@@ -3983,6 +4511,7 @@ export class BookingService {
     items: Awaited<ReturnType<typeof BookingItem.find>>;
     hourlyCancellation: HourlyCancellationOrchestratorResult;
     settlementPending: boolean;
+    refundPending: boolean;
   }> {
     const hourlyCancellation = await cancelHourlyBooking({
       orderId,
@@ -4009,6 +4538,7 @@ export class BookingService {
         items,
         hourlyCancellation,
         settlementPending: false,
+        refundPending: false,
       };
     }
 
@@ -4021,6 +4551,7 @@ export class BookingService {
         items,
         hourlyCancellation,
         settlementPending: false,
+        refundPending: false,
       };
     }
 
@@ -4056,6 +4587,11 @@ export class BookingService {
 
     const cancelReason =
       reason || result.reason || 'Hourly Helper cancelled by customer';
+    let paymentCancellationResult: unknown = null;
+    let refundFollowUpStatus: BookingRefundFollowUpStatus = order.paidAt
+      ? 'initiated'
+      : 'not_required';
+    let refundFollowUpError: string | undefined;
 
     // Payment first — settlement only, no fee recalculation.
     if (order.paidAt) {
@@ -4070,11 +4606,18 @@ export class BookingService {
         assignedAt: assignedAtIso,
         settlement: result.settlement,
       });
+      paymentCancellationResult = payResult;
       if (!payResult.success) {
-        throw new BadRequestError(
-          payResult.error || 'Failed to settle hourly cancellation payment',
-          'HOURLY_SETTLEMENT_FAILED',
+        refundFollowUpStatus = 'pending_admin';
+        refundFollowUpError = formatPaymentCancellationError(
+          payResult.error,
+          'Failed to settle hourly cancellation payment',
         );
+        logger.error('Hourly cancellation proceeding with refund pending admin review', {
+          orderId,
+          taskId: primaryTask ? String(primaryTask._id) : undefined,
+          error: refundFollowUpError,
+        });
       }
     }
 
@@ -4084,15 +4627,26 @@ export class BookingService {
       evaluatedAt: evaluatedAt.toISOString(),
       cancelledBy: 'CUSTOMER',
     };
-    order.status = order.paidAt ? 'refunded' : 'cancelled';
+    order.status =
+      order.paidAt && refundFollowUpStatus !== 'pending_admin'
+        ? 'refunded'
+        : 'cancelled';
     order.cancelledAt = evaluatedAt;
     order.cancellationReason = cancelReason;
+    order.refundFollowUpStatus = refundFollowUpStatus;
+    order.refundFollowUpError = refundFollowUpError;
 
     for (const task of tasks) {
       if (task.status === 'cancelled') continue;
       task.status = 'cancelled';
       task.cancelledAt = evaluatedAt;
       task.cancellationReason = cancelReason;
+      task.cancellationRefundStatus = resolveCancellationRefundStatus(
+        paymentCancellationResult,
+        order.paidAt ? result.settlement.refundAmountPaise : 0,
+        refundFollowUpStatus,
+      );
+      task.cancellationRefundId = extractCancellationRefundId(paymentCancellationResult);
       await task.save();
 
       if (isHelperAssignedOnTask(task)) {
@@ -4109,6 +4663,8 @@ export class BookingService {
       item.status = 'cancelled';
       item.cancelledAt = evaluatedAt;
       item.cancellationReason = cancelReason;
+      item.refundFollowUpStatus = refundFollowUpStatus;
+      item.refundFollowUpError = refundFollowUpError;
       await item.save();
     }
 
@@ -4121,6 +4677,18 @@ export class BookingService {
       taskTitle: tasks[0]?.title || 'Hourly Helper Booking',
       isPaidOrRefund: Boolean(order.paidAt),
     });
+    await BookingService.notifyOperationsOnBookingCancelled({
+      orderId,
+      taskId: primaryTask ? String(primaryTask._id) : undefined,
+      taskTitle: primaryTask?.title || 'Hourly Helper Booking',
+      customerUid,
+      cancellationReason: cancelReason,
+      refundFollowUpStatus,
+      refundAmount:
+        extractCancellationRefundAmount(paymentCancellationResult) ||
+        (result.settlement.refundAmountPaise / 100).toFixed(2),
+      refundError: refundFollowUpError,
+    });
 
     return {
       order,
@@ -4129,7 +4697,8 @@ export class BookingService {
         ...hourlyCancellation,
         bookingStatus: order.status,
       },
-      settlementPending: false,
+      settlementPending: refundFollowUpStatus === 'pending_admin',
+      refundPending: refundFollowUpStatus === 'pending_admin',
     };
   }
 
@@ -4178,6 +4747,10 @@ export class BookingService {
     const isLastActiveItem = remainingActive.length === 0;
     const isMultiItem = items.length > 1;
     let paymentCancellationResult: unknown = null;
+    let refundFollowUpStatus: BookingRefundFollowUpStatus = order.paidAt
+      ? 'initiated'
+      : 'not_required';
+    let refundFollowUpError: string | undefined;
 
     const taskStartIso = resolveTaskStartForCancellationPolicy({
       scheduledDate: task.scheduledDate,
@@ -4221,9 +4794,19 @@ export class BookingService {
           partnerAssigned,
         });
         if (!refundResult.success) {
-          throw new BadRequestError(refundResult.error || 'Refund failed for this service');
+          refundFollowUpStatus = 'pending_admin';
+          refundFollowUpError = formatPaymentCancellationError(
+            refundResult.error,
+            'Refund failed for this service',
+          );
+          logger.error('Book Now service cancellation proceeding with refund pending admin review', {
+            orderId,
+            taskId: String(task._id),
+            error: refundFollowUpError,
+          });
+        } else {
+          paymentCancellationResult = refundResult;
         }
-        paymentCancellationResult = refundResult;
       } else {
         const refundResult = await PaymentClient.cancelPaymentForTask({
           taskId: String(task._id),
@@ -4241,15 +4824,31 @@ export class BookingService {
           partnerAssigned,
         });
         if (!refundResult.success) {
-          throw new BadRequestError(refundResult.error || 'Refund failed for this service');
+          refundFollowUpStatus = 'pending_admin';
+          refundFollowUpError = formatPaymentCancellationError(
+            refundResult.error,
+            'Refund failed for this service',
+          );
+          logger.error('Book Now service cancellation proceeding with refund pending admin review', {
+            orderId,
+            taskId: String(task._id),
+            error: refundFollowUpError,
+          });
+        } else {
+          paymentCancellationResult = refundResult;
         }
-        paymentCancellationResult = refundResult;
       }
     }
 
     task.status = 'cancelled';
     task.cancelledAt = new Date();
     task.cancellationReason = reason || 'Cancelled by customer';
+    task.cancellationRefundStatus = resolveCancellationRefundStatus(
+      paymentCancellationResult,
+      0,
+      refundFollowUpStatus,
+    );
+    task.cancellationRefundId = extractCancellationRefundId(paymentCancellationResult);
     await task.save();
 
     if (isHelperAssignedOnTask(task)) {
@@ -4263,12 +4862,19 @@ export class BookingService {
     item.status = 'cancelled';
     item.cancelledAt = new Date();
     item.cancellationReason = reason || 'Cancelled by customer';
+    item.refundFollowUpStatus = refundFollowUpStatus;
+    item.refundFollowUpError = refundFollowUpError;
     await item.save();
 
     if (isLastActiveItem) {
-      order.status = order.paidAt ? 'refunded' : 'cancelled';
+      order.status =
+        order.paidAt && refundFollowUpStatus !== 'pending_admin'
+          ? 'refunded'
+          : 'cancelled';
       order.cancelledAt = new Date();
       order.cancellationReason = reason;
+      order.refundFollowUpStatus = refundFollowUpStatus;
+      order.refundFollowUpError = refundFollowUpError;
     }
 
     await order.save();
@@ -4280,8 +4886,24 @@ export class BookingService {
       taskTitle: task.title || item.skuSnapshot?.name || 'Booking',
       isPaidOrRefund: Boolean(order.paidAt || (paymentCancellationResult as any)?.success),
     });
+    await BookingService.notifyOperationsOnBookingCancelled({
+      orderId,
+      taskId: String(task._id),
+      taskTitle: task.title || item.skuSnapshot?.name || 'Booking',
+      customerUid,
+      cancellationReason: reason || 'Cancelled by customer',
+      refundFollowUpStatus,
+      refundAmount: extractCancellationRefundAmount(paymentCancellationResult),
+      refundError: refundFollowUpError,
+    });
 
-    return { order, item, remainingItems: remainingActive, paymentCancellationResult };
+    return {
+      order,
+      item,
+      remainingItems: remainingActive,
+      paymentCancellationResult,
+      refundPending: refundFollowUpStatus === 'pending_admin',
+    };
   }
 
   static async cancelBooking(orderId: string, customerUid: string, reason?: string) {
@@ -4302,8 +4924,12 @@ export class BookingService {
 
     const items = await BookingItem.find({ orderId });
     const taskIds = items.map((i) => i.taskId).filter(Boolean);
-    let refundInitiated = false;
+    let refundAttempted = false;
     let paymentCancellationResult: unknown = null;
+    let refundFollowUpStatus: BookingRefundFollowUpStatus = order.paidAt
+      ? 'initiated'
+      : 'not_required';
+    let refundFollowUpError: string | undefined;
 
     for (const taskId of taskIds) {
       const task = await Task.findById(taskId);
@@ -4312,7 +4938,8 @@ export class BookingService {
         throw new BadRequestError('Task already in progress');
       }
 
-      if (order.paidAt && !refundInitiated) {
+      if (order.paidAt && !refundAttempted) {
+        refundAttempted = true;
         const firstItem = items.find((i) => String(i.taskId) === String(task._id)) || items[0];
         const partnerAssigned = isHelperAssignedOnTask(task);
         const assignedAtIso = task.assignedAt
@@ -4353,15 +4980,30 @@ export class BookingService {
           partnerAssigned,
         });
         if (!refundResult.success) {
-          throw new BadRequestError(refundResult.error || 'Refund failed for this booking');
+          refundFollowUpStatus = 'pending_admin';
+          refundFollowUpError = formatPaymentCancellationError(
+            refundResult.error,
+            'Refund failed for this booking',
+          );
+          logger.error('Book Now cancellation proceeding with refund pending admin review', {
+            orderId,
+            taskId: String(task._id),
+            error: refundFollowUpError,
+          });
+        } else {
+          paymentCancellationResult = refundResult;
         }
-        paymentCancellationResult = refundResult;
-        refundInitiated = true;
       }
 
       task.status = 'cancelled';
       task.cancelledAt = new Date();
       task.cancellationReason = reason || 'Cancelled by customer';
+      task.cancellationRefundStatus = resolveCancellationRefundStatus(
+        paymentCancellationResult,
+        0,
+        refundFollowUpStatus,
+      );
+      task.cancellationRefundId = extractCancellationRefundId(paymentCancellationResult);
       await task.save();
 
       if (isHelperAssignedOnTask(task)) {
@@ -4373,9 +5015,30 @@ export class BookingService {
       }
     }
 
-    order.status = order.paidAt ? 'refunded' : 'cancelled';
+    if (order.paidAt && !refundAttempted) {
+      refundFollowUpStatus = 'pending_admin';
+      refundFollowUpError = 'No task was available to process the cancellation refund';
+      logger.error('Paid Book Now cancellation has no task to process its refund', { orderId });
+    }
+
+    for (const item of items) {
+      if (item.status === 'cancelled') continue;
+      item.status = 'cancelled';
+      item.cancelledAt = new Date();
+      item.cancellationReason = reason || 'Cancelled by customer';
+      item.refundFollowUpStatus = refundFollowUpStatus;
+      item.refundFollowUpError = refundFollowUpError;
+      await item.save();
+    }
+
+    order.status =
+      order.paidAt && refundFollowUpStatus !== 'pending_admin'
+        ? 'refunded'
+        : 'cancelled';
     order.cancelledAt = new Date();
     order.cancellationReason = reason;
+    order.refundFollowUpStatus = refundFollowUpStatus;
+    order.refundFollowUpError = refundFollowUpError;
     await order.save();
 
     void BookingService.notifyCustomerOnBookingCancelled({
@@ -4383,10 +5046,60 @@ export class BookingService {
       orderId,
       taskId: taskIds[0] ? String(taskIds[0]) : undefined,
       taskTitle: items[0]?.skuSnapshot?.name || 'Booking',
-      isPaidOrRefund: Boolean(order.paidAt || refundInitiated),
+      isPaidOrRefund: Boolean(order.paidAt || paymentCancellationResult),
     });
 
-    return { order, items, paymentCancellationResult };
+    const primaryTaskId = taskIds[0] ? String(taskIds[0]) : undefined;
+    await BookingService.notifyOperationsOnBookingCancelled({
+      orderId,
+      taskId: primaryTaskId,
+      taskTitle: items[0]?.skuSnapshot?.name || 'Booking',
+      customerUid,
+      cancellationReason: reason || 'Cancelled by customer',
+      refundFollowUpStatus,
+      refundAmount: extractCancellationRefundAmount(paymentCancellationResult),
+      refundError: refundFollowUpError,
+    });
+
+    return {
+      order,
+      items,
+      paymentCancellationResult,
+      refundPending: refundFollowUpStatus === 'pending_admin',
+    };
+  }
+
+  private static async notifyOperationsOnBookingCancelled(params: {
+    orderId: string;
+    taskId?: string;
+    taskTitle: string;
+    customerUid: string;
+    cancellationReason?: string;
+    refundFollowUpStatus: BookingRefundFollowUpStatus;
+    refundAmount?: string;
+    refundError?: string;
+  }): Promise<void> {
+    try {
+      await MainAdminNotificationClient.send({
+        type: 'customer_booking_cancelled',
+        bookingOrderId: params.orderId,
+        taskId: params.taskId,
+        taskTitle: params.taskTitle,
+        customerUid: params.customerUid,
+        cancellationReason: params.cancellationReason,
+        refundFollowUpStatus: params.refundFollowUpStatus,
+        refundAmount: params.refundAmount,
+        refundError: params.refundError,
+        occurredAt: new Date().toISOString(),
+      });
+    } catch (error) {
+      logger.error('Failed to dispatch customer booking cancellation notification to admins', {
+        orderId: params.orderId,
+        taskId: params.taskId,
+        refundFollowUpStatus: params.refundFollowUpStatus,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
   }
 
   private static async notifyCustomerOnBookingCancelled(params: {

@@ -11,6 +11,8 @@ export type BookingOrderStatus =
   | 'cancelled'
   | 'refunded';
 
+export type BookingRefundFollowUpStatus = 'not_required' | 'initiated' | 'pending_admin';
+
 /** Visit scheduling mode for a single BookingOrder (Instant | Scheduled). Not recurring. */
 export type BookingFulfillmentType = 'instant' | 'scheduled';
 
@@ -26,7 +28,7 @@ export interface IBookingAddress {
   line2?: string;
   city: string;
   state?: string;
-  pinCode: string;
+  pinCode?: string;
   coordinates?: [number, number];
 }
 
@@ -37,6 +39,9 @@ export interface IBookingOrder extends Document {
   customerUid: string;
   customerProfileId: Types.ObjectId;
   status: BookingOrderStatus;
+  checkoutReservationExpiresAt?: Date;
+  operationsCreated?: boolean;
+  operationsCreatedBy?: string;
   address: IBookingAddress;
   /**
    * How this visit starts. Missing on legacy package orders ⇒ treat as `scheduled`.
@@ -57,6 +62,8 @@ export interface IBookingOrder extends Document {
   paidAt?: Date;
   cancelledAt?: Date;
   cancellationReason?: string;
+  refundFollowUpStatus?: BookingRefundFollowUpStatus;
+  refundFollowUpError?: string;
   /**
    * Snapshot from Hourly Helper cancellation evaluator (idempotency / disputes).
    * Fixed-price Book Now cancel does not use this field.
@@ -132,13 +139,16 @@ const BookingOrderSchema = new Schema<IBookingOrder>(
       default: 'awaiting_payment',
       index: true,
     },
+    checkoutReservationExpiresAt: { type: Date, index: true },
+    operationsCreated: { type: Boolean, default: false, index: true },
+    operationsCreatedBy: { type: String, trim: true },
     address: {
       label: String,
       line1: { type: String, required: true },
       line2: String,
       city: { type: String, required: true },
       state: String,
-      pinCode: { type: String, required: true },
+      pinCode: String,
       coordinates: [Number],
     },
     fulfillmentType: {
@@ -160,6 +170,11 @@ const BookingOrderSchema = new Schema<IBookingOrder>(
     paidAt: Date,
     cancelledAt: Date,
     cancellationReason: String,
+    refundFollowUpStatus: {
+      type: String,
+      enum: ['not_required', 'initiated', 'pending_admin'],
+    },
+    refundFollowUpError: { type: String, trim: true },
     cancellationResult: { type: Schema.Types.Mixed, default: undefined },
     couponId: { type: String, default: null },
     couponCode: { type: String, default: null },

@@ -31,8 +31,12 @@ import {
   isBookNowOfferBeforeScheduledStart,
   partnerMatchesBookNowTaskWorkArea,
 } from '../services/BookNowAutoAssignService';
+import { isDeliveryPartner } from '../services/QcOrderAutoAssignService';
 import { undispatchedBookNowOfferFilter } from '../utils/bookNowOfferState';
 import { partnerOfferTaskMongoFilter } from '../utils/partnerOfferTasks';
+import { hasPartnerJourneyStarted } from '../utils/partnerCancellationPolicy';
+import { emitTaskStatusChanged } from '../socket/socketHandlers';
+import { invalidatePartnerLocationSubject } from '../services/PartnerLocationService';
 
 const requesterProfileKey = (id: unknown): string =>
   id instanceof mongoose.Types.ObjectId
@@ -323,28 +327,68 @@ export class PartnerBookNowController {
       if (partnerProfile) profileId = partnerProfile._id;
     }
 
-    if (!partnerProfile || !hasDeliveryLogisticsCategory(partnerProfile.partnerProfile)) {
+    if (!partnerProfile) {
       ApiResponse.success(res, [], 'Available Quick Commerce orders retrieved');
       return;
     }
 
-    // Fallback: resolve partner coordinates from profile if not passed in query
+    // Verify partner eligibility: approved status, delivery skills, active for QC, not on leave
+    {
+      const pp = partnerProfile.partnerProfile || {};
+      const roles: string[] = Array.isArray(partnerProfile.roles) ? partnerProfile.roles : [partnerProfile.role].filter(Boolean);
+      const isApproved = pp.status === 'approved' || roles.some((r) => ['delivery', 'delivery_partner'].includes(r));
+      if (!isApproved) {
+        logger.info(`[PartnerBookNow] getAvailableQcOrders: partner ${uid} not approved`);
+        ApiResponse.success(res, [], 'Available Quick Commerce orders retrieved');
+        return;
+      }
+      if (pp.onLeave === true) {
+        logger.info(`[PartnerBookNow] getAvailableQcOrders: partner ${uid} is on leave`);
+        ApiResponse.success(res, [], 'Available Quick Commerce orders retrieved');
+        return;
+      }
+      const isQcActive =
+        partnerProfile.activeForQCommerce !== false &&
+        pp.activeForQCommerce !== false &&
+        (partnerProfile.activeForQCommerce === true || pp.activeForQCommerce === true || pp.activeForQCommerceOrders === true);
+      if (!isQcActive) {
+        logger.info(`[PartnerBookNow] getAvailableQcOrders: partner ${uid} not active for Q-commerce`);
+        ApiResponse.success(res, [], 'Available Quick Commerce orders retrieved');
+        return;
+      }
+      if (!hasDeliveryLogisticsCategory(pp) || !isDeliveryPartner(partnerProfile)) {
+        logger.info(`[PartnerBookNow] getAvailableQcOrders: partner ${uid} does not have delivery partner role/skills`);
+        ApiResponse.success(res, [], 'Available Quick Commerce orders retrieved');
+        return;
+      }
+    }
+
+    // Fallback: resolve partner coordinates from live GPS location in profile if not passed in query
     if (
       (partnerLat === undefined || partnerLng === undefined || isNaN(partnerLat) || isNaN(partnerLng)) &&
       partnerProfile
     ) {
+      const liveLoc = (partnerProfile.location as { coordinates?: number[] } | undefined)?.coordinates
+        || (partnerProfile.currentLocation as { coordinates?: number[] } | undefined)?.coordinates
+        || (partnerProfile.liveLocation as { coordinates?: number[] } | undefined)?.coordinates;
       const homeLoc = (partnerProfile.homeLocation as { coordinates?: number[] } | undefined)?.coordinates;
-      const liveLoc = (partnerProfile.location as { coordinates?: number[] } | undefined)?.coordinates;
       const coords =
-        Array.isArray(liveLoc) && liveLoc.length === 2 && liveLoc[0] && liveLoc[1]
+        Array.isArray(liveLoc) && liveLoc.length === 2 && (liveLoc[0] !== 0 || liveLoc[1] !== 0)
           ? liveLoc
-          : Array.isArray(homeLoc) && homeLoc.length === 2 && homeLoc[0] && homeLoc[1]
+          : Array.isArray(homeLoc) && homeLoc.length === 2 && (homeLoc[0] !== 0 || homeLoc[1] !== 0)
           ? homeLoc
           : null;
       if (coords) {
         partnerLng = coords[0];
         partnerLat = coords[1];
       }
+    }
+
+    // Live GPS coordinates are required to calculate proximity
+    if (partnerLat === undefined || partnerLng === undefined || isNaN(partnerLat) || isNaN(partnerLng)) {
+      logger.info(`[PartnerBookNow] getAvailableQcOrders: no GPS location available for partner ${uid}`);
+      ApiResponse.success(res, [], 'Available Quick Commerce orders retrieved');
+      return;
     }
 
     // Connect to QC database
@@ -1199,6 +1243,12 @@ export class PartnerBookNowController {
         status: 'assigned',
       }).lean();
 
+      if (task && hasPartnerJourneyStarted(task)) {
+        throw new BadRequestError(
+          'You can cancel only before starting the journey. Please contact support for help with a task already in progress.',
+        );
+      }
+
       if (!task) {
         // Fallback: check quick commerce customerorders collection
         const CustomerOrders = mongoose.connection.collection('customerorders');
@@ -1217,6 +1267,11 @@ export class PartnerBookNowController {
 
         if (!qcOrder) {
           throw new BadRequestError('Task can only be cancelled before the journey is started');
+        }
+        if (hasPartnerJourneyStarted(qcOrder)) {
+          throw new BadRequestError(
+            'You can cancel only before starting the journey. Please contact support for help with a task already in progress.',
+          );
         }
 
         try {
@@ -1245,6 +1300,8 @@ export class PartnerBookNowController {
               confirmed: false,
               partnerAcceptedAt: null,
               assignedAt: null,
+              executionPhase: 'assigned',
+              executionPhaseUpdatedAt: new Date(),
               cancelledAt: new Date(),
               cancelledById: partnerOid,
               cancellationReason: cancellationReason || null,
@@ -1268,10 +1325,30 @@ export class PartnerBookNowController {
                 cancellationReason: cancellationReason || null,
               },
             } as any,
+            $unset: {
+              onTheWayAt: '',
+              arrivedAt: '',
+              journeyStarted: '',
+              startOtp: '',
+            },
           },
         );
 
         console.log(`[PartnerBookNow] updateLeadStatus: QC task=${id} uid=${uid} CANCELLED → returned to pool`);
+        const reopenedQcOrder = await CustomerOrders.findOne({ _id: qcOrder._id });
+        if (reopenedQcOrder) {
+          invalidatePartnerLocationSubject(String(qcOrder._id));
+          emitTaskStatusChanged(String(qcOrder._id), {
+            ...normalizeQcOrderToTask(reopenedQcOrder),
+            action: 'partner_cancelled',
+            executionPhase: 'assigned',
+            onTheWayAt: null,
+            arrivedAt: null,
+            journeyStarted: null,
+            startOtp: null,
+          });
+        }
+
         ApiResponse.success(
           res,
           { id: String(qcOrder._id), status: 'open', cancelled: true },
@@ -1305,8 +1382,14 @@ export class PartnerBookNowController {
             partnerUid: null,
             assigneeId: null,
             assigneeUid: null,
+            assignedTo: null,
+            assignedHelperName: null,
+            assignedToName: null,
+            assigneeName: null,
             partnerAcceptedAt: null,
             assignedAt: null,
+            executionPhase: 'assigned',
+            executionPhaseUpdatedAt: new Date(),
             cancelledAt: new Date(),
             cancelledById: partnerOid,
             cancellationReason: cancellationReason || null,
@@ -1330,6 +1413,12 @@ export class PartnerBookNowController {
               cancellationReason: cancellationReason || null,
             },
           },
+          $unset: {
+            onTheWayAt: '',
+            arrivedAt: '',
+            journeyStarted: '',
+            startOtp: '',
+          },
         },
         { new: true },
       );
@@ -1337,6 +1426,16 @@ export class PartnerBookNowController {
       if (!reopened) {
         throw new NotFoundError('Task not found or you are not the assigned partner');
       }
+      invalidatePartnerLocationSubject(String(reopened._id));
+      emitTaskStatusChanged(String(reopened._id), {
+        ...reopened.toObject(),
+        action: 'partner_cancelled',
+        executionPhase: 'assigned',
+        onTheWayAt: null,
+        arrivedAt: null,
+        journeyStarted: null,
+        startOtp: null,
+      });
 
       // Notify the customer that their assigned partner cancelled.
       try {

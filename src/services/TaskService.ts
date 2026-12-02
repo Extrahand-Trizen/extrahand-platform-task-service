@@ -48,6 +48,7 @@ import { notifyHelperRevisionRequested } from './revisionRequestedNotifications'
 import { isBookNowTaskForCompletion } from '../utils/isBookNowTaskForCompletion';
 import { assertMongoObjectIdTaskId } from '../utils/isMongoObjectId';
 import { assertBookNowRaiseIssueAllowed } from '../utils/bookNowRaiseIssueWindow';
+import { resolveCancellationRefundStatus } from '../utils/cancellationRefundStatus';
 import { BOOK_NOW_PARTNER_PAYOUT_COPY } from '../constants/bookNowPartnerPayoutCopy';
 import { buildCreateTaskApiResponse } from '../utils/buildCreateTaskApiResponse';
 import { applyTaskAreaToLocation } from '../utils/resolveTaskArea';
@@ -75,6 +76,7 @@ import {
   RECURRING_META_TAG_PREFIX,
 } from '../utils/recurringVisitMeta';
 import { resolveTaskStartForCancellationPolicy } from './cancellation/cancellationContext';
+import { formatPaymentCancellationError } from '../utils/paymentCancellationError';
 import { HourlyHelperLocationAvailabilityService } from './HourlyHelperLocationAvailabilityService';
 import {
   isHourlyHelperTask,
@@ -550,6 +552,94 @@ function getPendingAdditionalQuoteRequest(task: ITask): any | null {
     ? ((task as any).additionalQuoteRequests as any[])
     : [];
   return requests.find((request) => request?.status === "pending") || null;
+}
+
+function emitTaskExecutionProgress(
+  taskId: string,
+  task: {
+    status?: unknown;
+    executionPhase?: unknown;
+    onTheWayAt?: unknown;
+    arrivedAt?: unknown;
+  },
+): void {
+  emitTaskStatusChanged(taskId, {
+    _id: taskId,
+    status: task.status,
+    executionPhase: task.executionPhase,
+    onTheWayAt: task.onTheWayAt,
+    arrivedAt: task.arrivedAt,
+  });
+}
+
+function notifyCustomerOfHelperArrival(
+  task: {
+    requesterId?: unknown;
+    requesterUid?: unknown;
+    title?: unknown;
+  },
+  taskId: string,
+  performerUid: string,
+): void {
+  setImmediate(async () => {
+    try {
+      let requesterUid = String(task.requesterUid || '').trim();
+      const requesterProfileId = String(task.requesterId || '').trim();
+      if (requesterProfileId && mongoose.Types.ObjectId.isValid(requesterProfileId)) {
+        const requester = await mongoose.connection.collection('profiles').findOne(
+          { _id: new mongoose.Types.ObjectId(requesterProfileId) },
+          { projection: { uid: 1 } },
+        );
+        if (requester?.uid) requesterUid = String(requester.uid);
+      }
+
+      if (!requesterUid) {
+        logger.warn('[TaskService] Arrival notification skipped: requester UID is unavailable', {
+          taskId,
+        });
+        return;
+      }
+
+      const taskTitle = String(task.title || 'your work');
+      const title = 'Your professional has arrived';
+      const body = `Your professional has arrived for "${taskTitle}". Please share the start OTP to begin.`;
+      const data = {
+        taskId,
+        taskTitle,
+        status: 'assigned',
+        executionPhase: 'arrived',
+        action: 'arrived',
+        eventKey: 'TASK_UPDATED',
+        recipientRole: 'customer',
+      };
+
+      await Promise.all([
+        NotificationClient.send({
+          eventKey: 'TASK_UPDATED',
+          category: 'taskUpdates',
+          actorId: performerUid,
+          recipients: [requesterUid],
+          entity: { type: 'task', id: taskId },
+          title,
+          body,
+          data,
+        }),
+        InAppNotificationClient.send({
+          userId: requesterUid,
+          title,
+          body,
+          type: 'info',
+          category: 'taskUpdates',
+          data,
+        }),
+      ]);
+    } catch (error) {
+      logger.error('[TaskService] Failed to notify customer of helper arrival', {
+        taskId,
+        error,
+      });
+    }
+  });
 }
 
 export class TaskService {
@@ -1091,7 +1181,7 @@ export class TaskService {
     if (status) query.status = status;
 
     const tasks = await Task.find(query)
-      .select(MY_TASKS_LIST_SELECT)
+      .select(`${MY_TASKS_LIST_SELECT} bookingQuantity`)
       .sort({ createdAt: -1 })
       .skip(skip)
       .limit(effectiveLimit)
@@ -3070,7 +3160,12 @@ export class TaskService {
           qcUpdate.completedAt = now;
           qcUpdate.completionStatus = 'approved';
           qcUpdate.completionApprovedAt = now;
-          qcUpdate.fulfillmentStatus = 'HANDED_OVER';
+          // Only advance fulfillmentStatus to HANDED_OVER if order was already READY, or COMPLETED if already HANDED_OVER
+          if (qcOrder.fulfillmentStatus === 'HANDED_OVER') {
+            qcUpdate.fulfillmentStatus = 'COMPLETED';
+          } else if (qcOrder.fulfillmentStatus === 'READY') {
+            qcUpdate.fulfillmentStatus = 'HANDED_OVER';
+          }
         } else if (status === 'cancelled') {
           qcUpdate.cancelledAt = now;
           qcUpdate.cancelledById = profileId;
@@ -3194,7 +3289,14 @@ export class TaskService {
     }
 
     let cancellationPaymentResult:
-      | { success: boolean; cancelled?: boolean; refundRequired?: boolean; refund?: unknown; error?: string }
+      | {
+          success: boolean;
+          cancelled?: boolean;
+          refundRequired?: boolean;
+          refundPending?: boolean;
+          refund?: unknown;
+          error?: string;
+        }
       | null = null;
 
     if (status === "cancelled") {
@@ -3337,8 +3439,10 @@ export class TaskService {
         });
         if (!payResult.success) {
           throw new BadRequestError(
-            payResult.error ||
-              "Payment could not be cancelled or refunded. Please try again or contact support."
+            formatPaymentCancellationError(
+              payResult.error,
+              'Payment could not be cancelled or refunded. Please try again or contact support.',
+            ),
           );
         }
       }
@@ -3375,6 +3479,16 @@ export class TaskService {
       updateData.cancelledAt = new Date();
       updateData.cancelledById = profileId; // âœ… Updated from cancelledBy
       updateData.cancellationReason = options?.cancellationReason;
+      const refund =
+        cancellationPaymentResult?.refund && typeof cancellationPaymentResult.refund === 'object'
+          ? (cancellationPaymentResult.refund as { refundId?: unknown })
+          : null;
+      const refundId = String(refund?.refundId || '').trim();
+      updateData.cancellationRefundStatus =
+        resolveCancellationRefundStatus(cancellationPaymentResult);
+      if (refundId && updateData.cancellationRefundStatus !== 'not_required') {
+        updateData.cancellationRefundId = refundId;
+      }
     }
 
     // Clear OTP state once task leaves assigned state.
@@ -3537,6 +3651,7 @@ export class TaskService {
             status,
             eventKey: 'TASK_UPDATED',
             entityType: 'task',
+            recipientRole: 'customer',
           };
 
           // Push notification (FCM)
@@ -4084,7 +4199,10 @@ export class TaskService {
             journeyStarted: journeyStartedRecord,
             updatedAt: now,
           });
-        } else if (needsJourneyStartedUpdate(qcOrder.journeyStarted, journeyStarted)) {
+        } else if (
+          needsJourneyStartedUpdate(qcOrder.journeyStarted, journeyStarted) ||
+          String(qcOrder.executionPhase || '').toLowerCase() !== 'on_the_way'
+        ) {
           await updateQcOrderById(qcOrder._id, {
             executionPhase: 'on_the_way',
             onTheWayAt: journeyStartedRecord.at,
@@ -4092,6 +4210,12 @@ export class TaskService {
             updatedAt: now,
           });
         }
+        emitTaskExecutionProgress(String(qcOrder._id), {
+          status: qcOrder.status,
+          executionPhase: 'on_the_way',
+          onTheWayAt: journeyStartedRecord.at,
+          arrivedAt: qcOrder.arrivedAt,
+        });
         const requesterUid = String(qcOrder.requesterUid || qcOrder.userId || '');
         const requesterName = String(qcOrder.customerName || qcOrder.address?.name || 'Customer');
         await enqueueStartOtpNotifications({
@@ -4209,12 +4333,16 @@ export class TaskService {
       invalidatePartnerLocationSubject(effectiveTaskId);
       if (effectiveTaskId !== taskId) invalidatePartnerLocationSubject(taskId);
     }
-    if (needsJourneyStartedUpdate(workTask.journeyStarted, journeyStarted)) {
+    if (
+      needsJourneyStartedUpdate(workTask.journeyStarted, journeyStarted) ||
+      String(workTask.executionPhase || '').toLowerCase() !== 'on_the_way'
+    ) {
       const updatedJourneyTask = await Task.findOneAndUpdate(
         {
           _id: workTask._id,
           status: 'assigned',
           $or: [
+            { executionPhase: { $ne: 'on_the_way' } },
             { 'journeyStarted.at': { $exists: false } },
             { 'journeyStarted.at': null },
             { 'journeyStarted.location.lat': { $exists: false } },
@@ -4242,6 +4370,8 @@ export class TaskService {
       invalidatePartnerLocationSubject(effectiveTaskId);
       if (effectiveTaskId !== taskId) invalidatePartnerLocationSubject(taskId);
     }
+
+    emitTaskExecutionProgress(effectiveTaskId, workTask);
 
     const { workTitle: workTitleForOtp, visitNumber } =
       await RecurringVisitService.resolveStartOtpWorkTitle(workTask);
@@ -4414,7 +4544,9 @@ export class TaskService {
           });
         }
         const updated = await findQcOrderById(qcOrder._id);
-        return normalizeQcOrderToTask(updated) as unknown as ITask;
+        const updatedTask = normalizeQcOrderToTask(updated) as unknown as ITask;
+        emitTaskExecutionProgress(String(qcOrder._id), updatedTask);
+        return updatedTask;
       }
 
       throw new NotFoundError("Task not found");
@@ -4894,7 +5026,7 @@ export class TaskService {
   static async markExecutionArrived(
     taskId: string,
     performerProfileId: mongoose.Types.ObjectId,
-    _performerUid: string
+    performerUid: string
   ): Promise<ITask> {
     const task = await Task.findById(taskId);
     if (!task) {
@@ -4909,6 +5041,9 @@ export class TaskService {
           throw new ForbiddenError("Only assigned performer can mark arrival");
         }
 
+        const wasAlreadyArrived =
+          String(qcOrder.executionPhase || '').toLowerCase() === 'arrived' ||
+          Boolean(qcOrder.arrivedAt);
         const now = new Date();
         await updateQcOrderById(qcOrder._id, {
           executionPhase: "arrived",
@@ -4916,7 +5051,16 @@ export class TaskService {
           updatedAt: now,
         });
         const updated = await findQcOrderById(qcOrder._id);
-        return normalizeQcOrderToTask(updated) as unknown as ITask;
+        const updatedTask = normalizeQcOrderToTask(updated) as unknown as ITask;
+        emitTaskExecutionProgress(String(qcOrder._id), updatedTask);
+        if (!wasAlreadyArrived) {
+          notifyCustomerOfHelperArrival(
+            updatedTask as unknown as { requesterId?: unknown; requesterUid?: unknown; title?: unknown },
+            String(qcOrder._id),
+            performerUid,
+          );
+        }
+        return updatedTask;
       }
       throw new NotFoundError("Task not found");
     }
@@ -4952,6 +5096,12 @@ export class TaskService {
     if (effectiveTaskId !== taskId) {
       TaskService.invalidateTaskCache(taskId);
     }
+    emitTaskExecutionProgress(effectiveTaskId, updated);
+    notifyCustomerOfHelperArrival(
+      updated as unknown as { requesterId?: unknown; requesterUid?: unknown; title?: unknown },
+      effectiveTaskId,
+      performerUid,
+    );
     return updated as unknown as ITask;
   }
 

@@ -3,17 +3,23 @@ import logger from '../config/logger';
 import { config } from '../config/env';
 
 export type MainAdminNotificationEvent = {
-  type: 'aadhaar_verification_failed' | 'task_posted';
+  type: 'aadhaar_verification_failed' | 'task_posted' | 'customer_booking_cancelled';
   userId?: string;
   userName?: string;
   userEmail?: string;
   userPhone?: string;
   taskId?: string;
   taskTitle?: string;
+  bookingOrderId?: string;
+  customerUid?: string;
+  cancellationReason?: string;
+  refundFollowUpStatus?: 'not_required' | 'initiated' | 'pending_admin';
+  refundAmount?: string;
+  refundError?: string;
   occurredAt?: string;
 };
 
-const LOG_PREFIX = '[TaskPostedInAppNotification][task-service]';
+const LOG_PREFIX = '[MainAdminInAppNotification][task-service]';
 
 export class MainAdminNotificationClient {
   static async dispatchBookNowWorkWhatsApp(event: {
@@ -68,7 +74,7 @@ export class MainAdminNotificationClient {
     const baseUrl = config.MAIN_ADMIN_SERVICE_URL.replace(/\/+$/, '');
     const url = `${baseUrl}/api/v1/notifications/events`;
 
-    logger.info(`${LOG_PREFIX} Sending task_posted event to main-admin-server`, {
+    logger.info(`${LOG_PREFIX} Sending event to main-admin-server`, {
       service: 'extrahand-platform-task-service',
       eventType: event.type,
       taskId: event.taskId,
@@ -97,7 +103,7 @@ export class MainAdminNotificationClient {
         return;
       }
 
-      logger.info(`${LOG_PREFIX} Main-admin accepted notification after task posted`, {
+      logger.info(`${LOG_PREFIX} Main-admin accepted notification`, {
         service: 'extrahand-platform-task-service',
         eventType: event.type,
         taskId: event.taskId,

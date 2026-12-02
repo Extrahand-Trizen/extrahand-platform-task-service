@@ -35,6 +35,8 @@ export interface IProjectExecution {
 export interface ITask extends Document {
   title: string;
   description: string;
+  serviceIncludes?: string[];
+  serviceNotIncludes?: string[];
 
   category:
     // ── Legacy broad enums (kept for backward-compat) ──────────────────────
@@ -410,6 +412,8 @@ export interface ITask extends Document {
   cancelledAt?: Date;
   cancelledById?: mongoose.Types.ObjectId; // ObjectId reference to Profile
   cancellationReason?: string;
+  cancellationRefundStatus?: 'not_required' | 'initiated' | 'pending_admin';
+  cancellationRefundId?: string;
   assignmentAttempts?: Array<{
     attempt: number;
     partnerId?: mongoose.Types.ObjectId | string;
@@ -447,8 +451,12 @@ export interface ITask extends Document {
    */
   /** marketplace = bid flow; book_now = paid upfront, ops assigns helper */
   bookingSource?: 'marketplace' | 'book_now';
+  operationsCreated?: boolean;
+  operationsPaymentStatus?: 'pending' | 'paid';
+  isTeamPosted?: boolean;
   bookingOrderId?: string;
   bookingItemId?: string;
+  bookingQuantity?: number;
   assignmentStatus?: 'pending' | 'assigned' | 'failed';
   assignmentOffer?: {
     stage: 'preferred' | 'area_rule' | 'all' | 'closed';
@@ -550,6 +558,8 @@ const TaskSchema = new Schema<ITask>(
   {
     title: { type: String, required: true, trim: true, maxlength: 200 },
     description: { type: String, required: true, trim: true, maxlength: 2000 },
+    serviceIncludes: [{ type: String, trim: true }],
+    serviceNotIncludes: [{ type: String, trim: true }],
 
     category: {
       type: String,
@@ -1120,6 +1130,11 @@ const TaskSchema = new Schema<ITask>(
       index: true,
     },
     cancellationReason: String,
+    cancellationRefundStatus: {
+      type: String,
+      enum: ['not_required', 'initiated', 'pending_admin'],
+    },
+    cancellationRefundId: String,
     assignmentAttempts: {
       type: [
         {
@@ -1158,8 +1173,16 @@ const TaskSchema = new Schema<ITask>(
       default: 'marketplace',
       index: true,
     },
+    operationsCreated: { type: Boolean, default: undefined, index: true },
+    operationsPaymentStatus: {
+      type: String,
+      enum: ['pending', 'paid'],
+      default: undefined,
+    },
+    isTeamPosted: { type: Boolean, default: undefined, index: true },
     bookingOrderId: { type: String, index: true },
     bookingItemId: String,
+    bookingQuantity: { type: Number, min: 1 },
     preferredHelperGender: {
       type: String,
       enum: ['any', 'male', 'female'],
