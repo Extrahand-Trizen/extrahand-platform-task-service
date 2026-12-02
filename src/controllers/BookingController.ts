@@ -119,6 +119,45 @@ function resolveOneTimeOperationsAddress(source: any): BookingAddress | null {
 }
 
 export class BookingController {
+  static async getInternalPendingRefundFollowUps(req: Request, res: Response): Promise<void> {
+    if (String(req.headers['x-service-name'] || '') !== 'main-admin-service') {
+      throw new ForbiddenError('Refund follow-up access is restricted to the admin service');
+    }
+
+    const rawLimit = Number(req.query.limit);
+    const rawOffset = Number(req.query.offset);
+    const limit = Number.isFinite(rawLimit)
+      ? Math.min(Math.max(Math.floor(rawLimit), 1), 100)
+      : 20;
+    const offset = Number.isFinite(rawOffset) ? Math.max(Math.floor(rawOffset), 0) : 0;
+    const search = typeof req.query.q === 'string' ? req.query.q : undefined;
+    const rawPostedBy = req.query.postedBy;
+    let postedBy: 'customer' | 'team_member' | undefined;
+    if (typeof rawPostedBy === 'string') {
+      if (rawPostedBy !== 'customer' && rawPostedBy !== 'team_member') {
+        throw new BadRequestError('postedBy must be customer or team_member');
+      }
+      postedBy = rawPostedBy;
+    }
+    const result = await BookingService.listPendingRefundFollowUps({
+      search,
+      postedBy,
+      limit,
+      offset,
+    });
+
+    res.json({
+      success: true,
+      data: result.rows,
+      pagination: {
+        page: Math.floor(offset / limit) + 1,
+        limit,
+        total: result.total,
+        pages: Math.ceil(result.total / limit),
+      },
+    });
+  }
+
   static async getOperationsSlotAvailability(req: Request, res: Response): Promise<void> {
     if (String(req.headers['x-service-name'] || '') !== 'main-admin-service') {
       throw new ForbiddenError('Operations booking access is restricted to the admin service');

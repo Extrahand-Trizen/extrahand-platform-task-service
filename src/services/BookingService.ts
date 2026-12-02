@@ -133,6 +133,36 @@ function extractCancellationRefundAmount(result: unknown): string | undefined {
     : undefined;
 }
 
+function resolveCancellationRefundStatus(
+  result: unknown,
+  fallbackRefundAmountPaise = 0,
+  followUpStatus?: BookingRefundFollowUpStatus,
+): 'not_required' | 'initiated' | 'pending_admin' {
+  if (followUpStatus === 'pending_admin') return 'pending_admin';
+  const paymentResult =
+    result && typeof result === 'object'
+      ? (result as {
+          refundPending?: unknown;
+          refundRequired?: unknown;
+          refund?: { refundId?: unknown } | null;
+        })
+      : {};
+  if (paymentResult.refundPending === true) return 'pending_admin';
+  if (typeof paymentResult.refundRequired === 'boolean') {
+    return paymentResult.refundRequired ? 'initiated' : 'not_required';
+  }
+  if (String(paymentResult.refund?.refundId || '').trim()) return 'initiated';
+  return fallbackRefundAmountPaise > 0 ? 'initiated' : 'not_required';
+}
+
+function extractCancellationRefundId(result: unknown): string | undefined {
+  if (!result || typeof result !== 'object') return undefined;
+  const refund = (result as { refund?: unknown }).refund;
+  if (!refund || typeof refund !== 'object') return undefined;
+  const refundId = String((refund as { refundId?: unknown }).refundId || '').trim();
+  return refundId || undefined;
+}
+
 export type BookingAddress = {
   label?: string;
   line1: string;
@@ -701,6 +731,143 @@ function orderScheduleFromLine(line: ResolvedLine | undefined) {
 }
 
 export class BookingService {
+  static async listPendingRefundFollowUps(params: {
+    search?: string;
+    postedBy?: 'customer' | 'team_member';
+    limit: number;
+    offset: number;
+  }): Promise<{ rows: Array<Record<string, unknown>>; total: number }> {
+    const search = params.search?.trim();
+    const searchRegex = search
+      ? new RegExp(search.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i')
+      : undefined;
+    const itemFilter: Record<string, unknown> = {
+      refundFollowUpStatus: 'pending_admin',
+    };
+    const pendingItemOrderIds = await BookingItem.distinct('orderId', {
+      refundFollowUpStatus: 'pending_admin',
+    });
+    const creatorFilter =
+      params.postedBy === 'team_member'
+        ? { operationsCreated: true }
+        : params.postedBy === 'customer'
+          ? { operationsCreated: { $ne: true } }
+          : {};
+    const matchingItemOrderIds = params.postedBy
+      ? await BookingOrder.distinct('orderId', {
+          orderId: { $in: pendingItemOrderIds },
+          ...creatorFilter,
+        })
+      : pendingItemOrderIds;
+    if (params.postedBy) {
+      itemFilter.orderId = { $in: matchingItemOrderIds };
+    }
+    if (searchRegex) {
+      const customerOrderIds = await BookingOrder.distinct('orderId', {
+        orderId: { $in: matchingItemOrderIds },
+        customerUid: searchRegex,
+      });
+      itemFilter.$or = [
+        { orderId: searchRegex },
+        { orderId: { $in: customerOrderIds } },
+        { 'skuSnapshot.name': searchRegex },
+        { 'skuSnapshot.slug': searchRegex },
+        { refundFollowUpError: searchRegex },
+      ];
+    }
+
+    const orderFilter: Record<string, unknown> = {
+      refundFollowUpStatus: 'pending_admin',
+      ...creatorFilter,
+      ...(pendingItemOrderIds.length > 0
+        ? { orderId: { $nin: pendingItemOrderIds } }
+        : {}),
+    };
+    if (searchRegex) {
+      orderFilter.$or = [
+        { orderId: searchRegex },
+        { customerUid: searchRegex },
+        { serviceType: searchRegex },
+        { refundFollowUpError: searchRegex },
+      ];
+    }
+
+    const fetchLimit = params.offset + params.limit;
+    const [items, itemTotal, orders, orderTotal] = await Promise.all([
+      BookingItem.find(itemFilter)
+        .sort({ updatedAt: -1, _id: -1 })
+        .limit(fetchLimit)
+        .lean(),
+      BookingItem.countDocuments(itemFilter),
+      BookingOrder.find(orderFilter)
+        .sort({ updatedAt: -1, _id: -1 })
+        .limit(fetchLimit)
+        .lean(),
+      BookingOrder.countDocuments(orderFilter),
+    ]);
+
+    const itemOrderIds = [...new Set(items.map((item) => item.orderId))];
+    const taskIds = items.flatMap((item) => (item.taskId ? [item.taskId] : []));
+    const [relatedOrders, tasks] = await Promise.all([
+      BookingOrder.find({ orderId: { $in: itemOrderIds } })
+        .select(
+          'orderId customerUid total serviceType bookingKind operationsCreated operationsCreatedBy refundFollowUpError',
+        )
+        .lean(),
+      Task.find({ _id: { $in: taskIds } })
+        .select('_id title')
+        .lean(),
+    ]);
+    const orderById = new Map(relatedOrders.map((order) => [order.orderId, order]));
+    const taskById = new Map(tasks.map((task) => [String(task._id), task.title]));
+
+    const rows = [
+      ...items.map((item) => {
+        const order = orderById.get(item.orderId);
+        const taskId = item.taskId ? String(item.taskId) : undefined;
+        const occurredAt = item.cancelledAt || item.updatedAt || item.createdAt;
+        return {
+          id: String(item._id),
+          bookingOrderId: item.orderId,
+          bookingItemId: String(item._id),
+          taskId,
+          taskTitle: taskId ? taskById.get(taskId) : undefined,
+          customerUid: order?.customerUid,
+          postedBy: order?.operationsCreated ? 'team_member' : 'customer',
+          teamMemberId: order?.operationsCreatedBy,
+          serviceName: item.skuSnapshot?.name || item.skuSnapshot?.slug || 'Book Now service',
+          serviceAmount: item.lineTotal,
+          refundError: item.refundFollowUpError || order?.refundFollowUpError,
+          occurredAt: occurredAt?.toISOString(),
+          updatedAt: item.updatedAt?.toISOString(),
+        };
+      }),
+      ...orders.map((order) => ({
+        id: `order:${order.orderId}`,
+        bookingOrderId: order.orderId,
+        customerUid: order.customerUid,
+        postedBy: order.operationsCreated ? 'team_member' : 'customer',
+        teamMemberId: order.operationsCreatedBy,
+        serviceName: order.serviceType || order.bookingKind || 'Booking',
+        serviceAmount: order.total,
+        refundError: order.refundFollowUpError,
+        occurredAt: order.cancelledAt?.toISOString() || order.updatedAt?.toISOString(),
+        updatedAt: order.updatedAt?.toISOString(),
+      })),
+    ];
+
+    rows.sort(
+      (left, right) =>
+        new Date(String(right.updatedAt || right.occurredAt || 0)).getTime() -
+        new Date(String(left.updatedAt || left.occurredAt || 0)).getTime(),
+    );
+
+    return {
+      rows: rows.slice(params.offset, params.offset + params.limit),
+      total: itemTotal + orderTotal,
+    };
+  }
+
   static async getFirstBookingEligibleCustomerUids(uids: string[]): Promise<string[]> {
     const normalizedUids = Array.from(
       new Set(
@@ -4260,6 +4427,12 @@ export class BookingService {
       task.status = 'cancelled';
       task.cancelledAt = cancelledAt;
       task.cancellationReason = cancelReason;
+      task.cancellationRefundStatus = resolveCancellationRefundStatus(
+        paymentCancellationResult,
+        order.paidAt ? evaluation.settlement.refundAmountPaise : 0,
+        refundFollowUpStatus,
+      );
+      task.cancellationRefundId = extractCancellationRefundId(paymentCancellationResult);
       if (task.projectExecution) {
         const pe = task.projectExecution as {
           status?: string;
@@ -4484,6 +4657,12 @@ export class BookingService {
       task.status = 'cancelled';
       task.cancelledAt = evaluatedAt;
       task.cancellationReason = cancelReason;
+      task.cancellationRefundStatus = resolveCancellationRefundStatus(
+        paymentCancellationResult,
+        order.paidAt ? result.settlement.refundAmountPaise : 0,
+        refundFollowUpStatus,
+      );
+      task.cancellationRefundId = extractCancellationRefundId(paymentCancellationResult);
       await task.save();
 
       if (isHelperAssignedOnTask(task)) {
@@ -4680,6 +4859,12 @@ export class BookingService {
     task.status = 'cancelled';
     task.cancelledAt = new Date();
     task.cancellationReason = reason || 'Cancelled by customer';
+    task.cancellationRefundStatus = resolveCancellationRefundStatus(
+      paymentCancellationResult,
+      0,
+      refundFollowUpStatus,
+    );
+    task.cancellationRefundId = extractCancellationRefundId(paymentCancellationResult);
     await task.save();
 
     if (isHelperAssignedOnTask(task)) {
@@ -4829,6 +5014,12 @@ export class BookingService {
       task.status = 'cancelled';
       task.cancelledAt = new Date();
       task.cancellationReason = reason || 'Cancelled by customer';
+      task.cancellationRefundStatus = resolveCancellationRefundStatus(
+        paymentCancellationResult,
+        0,
+        refundFollowUpStatus,
+      );
+      task.cancellationRefundId = extractCancellationRefundId(paymentCancellationResult);
       await task.save();
 
       if (isHelperAssignedOnTask(task)) {

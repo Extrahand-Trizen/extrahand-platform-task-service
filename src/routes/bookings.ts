@@ -9,6 +9,10 @@ const router = Router();
 router.use(serviceAuthMiddleware);
 
 router.get(
+  '/internal/refund-follow-ups',
+  asyncHandler(BookingController.getInternalPendingRefundFollowUps),
+);
+router.get(
   '/internal/operations/slot-availability',
   asyncHandler(BookingController.getOperationsSlotAvailability),
 );

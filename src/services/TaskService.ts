@@ -3288,7 +3288,14 @@ export class TaskService {
     }
 
     let cancellationPaymentResult:
-      | { success: boolean; cancelled?: boolean; refundRequired?: boolean; refund?: unknown; error?: string }
+      | {
+          success: boolean;
+          cancelled?: boolean;
+          refundRequired?: boolean;
+          refundPending?: boolean;
+          refund?: unknown;
+          error?: string;
+        }
       | null = null;
 
     if (status === "cancelled") {
@@ -3471,6 +3478,22 @@ export class TaskService {
       updateData.cancelledAt = new Date();
       updateData.cancelledById = profileId; // âœ… Updated from cancelledBy
       updateData.cancellationReason = options?.cancellationReason;
+      const refund =
+        cancellationPaymentResult?.refund && typeof cancellationPaymentResult.refund === 'object'
+          ? (cancellationPaymentResult.refund as { refundId?: unknown })
+          : null;
+      const refundId = String(refund?.refundId || '').trim();
+      const refundRequired =
+        typeof cancellationPaymentResult?.refundRequired === 'boolean'
+          ? cancellationPaymentResult.refundRequired
+          : Boolean(refundId);
+      updateData.cancellationRefundStatus =
+        cancellationPaymentResult?.refundPending === true
+          ? 'pending_admin'
+          : refundRequired
+            ? 'initiated'
+            : 'not_required';
+      if (refundId) updateData.cancellationRefundId = refundId;
     }
 
     // Clear OTP state once task leaves assigned state.
