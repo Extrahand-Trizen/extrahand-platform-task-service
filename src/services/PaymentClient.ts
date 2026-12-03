@@ -469,8 +469,16 @@ export class PaymentClient {
     posterUid: string;
     amount: number;
     taskId: string;
+    linkedByAdminId: string;
+    expectedCurrentBookingOrderId?: string | null;
+    expectedCurrentTaskId?: string;
     lineItemTaskIds?: Array<{ packageSlug?: string; taskId: string }>;
-  }): Promise<{ success: boolean; escrow?: any; error?: string }> {
+  }): Promise<{
+    success: boolean;
+    escrow?: any;
+    error?: string;
+    reassignedFromBookingOrderId?: string | null;
+  }> {
     try {
       if (!this.baseURL || !this.serviceAuthToken) {
         this.initialize();
@@ -483,6 +491,9 @@ export class PaymentClient {
           posterUid: params.posterUid,
           amount: params.amount,
           taskId: params.taskId,
+          linkedByAdminId: params.linkedByAdminId,
+          expectedCurrentBookingOrderId: params.expectedCurrentBookingOrderId,
+          expectedCurrentTaskId: params.expectedCurrentTaskId,
           lineItemTaskIds: params.lineItemTaskIds,
         },
         {
@@ -496,7 +507,11 @@ export class PaymentClient {
       );
 
       if (response.data.success) {
-        return { success: true, escrow: response.data.escrow };
+        return {
+          success: true,
+          escrow: response.data.escrow,
+          reassignedFromBookingOrderId: response.data.reassignedFromBookingOrderId,
+        };
       }
 
       return {
