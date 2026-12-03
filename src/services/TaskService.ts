@@ -39,11 +39,9 @@ import { recurringVisitConfig } from '../config/recurringVisitConfig';
 import { schedulePostCreateNotifications } from './taskPostCreateNotifications';
 import { BookNowAutoAssignService } from './BookNowAutoAssignService';
 import {
-  isHourlyCleaningAssistTask,
   isPartnerOfferTask,
   partnerOfferTaskMongoFilter,
 } from '../utils/partnerOfferTasks';
-import { hasBookNowOfferStarted } from '../utils/bookNowOfferState';
 import { notifyHelperRevisionRequested } from './revisionRequestedNotifications';
 import { isBookNowTaskForCompletion } from '../utils/isBookNowTaskForCompletion';
 import { assertMongoObjectIdTaskId } from '../utils/isMongoObjectId';
@@ -1343,29 +1341,44 @@ export class TaskService {
       throw new NotFoundError("Task not found");
     }
 
-    task = await enrichBookNowTaskScheduleFromBooking(task);
+    try {
+      task = await enrichBookNowTaskScheduleFromBooking(task);
+    } catch (error) {
+      logger.warn('Failed to enrich task schedule from booking; returning task details without it', {
+        taskId,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
 
     const taskDetails = task as unknown as Record<string, unknown>;
     const bookingOrderIdForDetail = String(taskDetails.bookingOrderId || '').trim();
     if (bookingOrderIdForDetail) {
-      const bookingOrder = await BookingOrder.findOne({ orderId: bookingOrderIdForDetail })
-        .select('orderId subtotal total scheduledDate scheduledTimeStart scheduledTimeEnd timeSlot rescheduleCount originalScheduledDate originalScheduledTimeStart originalScheduledTimeEnd rescheduleHistory')
-        .lean();
-      if (bookingOrder) {
-        taskDetails.bookingOrderTotal = Number(
-          bookingOrder.subtotal ?? bookingOrder.total ?? 0,
-        );
-        taskDetails.rescheduleCount = Number(
-          taskDetails.rescheduleCount ?? bookingOrder.rescheduleCount ?? 0,
-        );
-        taskDetails.scheduledDate ??= bookingOrder.scheduledDate;
-        taskDetails.scheduledTimeStart ??= bookingOrder.scheduledTimeStart;
-        taskDetails.scheduledTimeEnd ??= bookingOrder.scheduledTimeEnd;
-        taskDetails.timeSlot ??= bookingOrder.timeSlot;
-        taskDetails.originalScheduledDate ??= bookingOrder.originalScheduledDate;
-        taskDetails.originalScheduledTimeStart ??= bookingOrder.originalScheduledTimeStart;
-        taskDetails.originalScheduledTimeEnd ??= bookingOrder.originalScheduledTimeEnd;
-        taskDetails.rescheduleHistory ??= bookingOrder.rescheduleHistory;
+      try {
+        const bookingOrder = await BookingOrder.findOne({ orderId: bookingOrderIdForDetail })
+          .select('orderId subtotal total scheduledDate scheduledTimeStart scheduledTimeEnd timeSlot rescheduleCount originalScheduledDate originalScheduledTimeStart originalScheduledTimeEnd rescheduleHistory')
+          .lean();
+        if (bookingOrder) {
+          taskDetails.bookingOrderTotal = Number(
+            bookingOrder.subtotal ?? bookingOrder.total ?? 0,
+          );
+          taskDetails.rescheduleCount = Number(
+            taskDetails.rescheduleCount ?? bookingOrder.rescheduleCount ?? 0,
+          );
+          taskDetails.scheduledDate ??= bookingOrder.scheduledDate;
+          taskDetails.scheduledTimeStart ??= bookingOrder.scheduledTimeStart;
+          taskDetails.scheduledTimeEnd ??= bookingOrder.scheduledTimeEnd;
+          taskDetails.timeSlot ??= bookingOrder.timeSlot;
+          taskDetails.originalScheduledDate ??= bookingOrder.originalScheduledDate;
+          taskDetails.originalScheduledTimeStart ??= bookingOrder.originalScheduledTimeStart;
+          taskDetails.originalScheduledTimeEnd ??= bookingOrder.originalScheduledTimeEnd;
+          taskDetails.rescheduleHistory ??= bookingOrder.rescheduleHistory;
+        }
+      } catch (error) {
+        logger.warn('Failed to enrich task details from booking order; returning task without booking metadata', {
+          taskId,
+          bookingOrderId: bookingOrderIdForDetail,
+          error: error instanceof Error ? error.message : String(error),
+        });
       }
     }
 
@@ -1387,81 +1400,6 @@ export class TaskService {
           taskId,
           error: healErr instanceof Error ? healErr.message : String(healErr),
         });
-      }
-    }
-
-    // Don't reconstruct dispatch history for terminal bookings while serving task details.
-    const isTerminalTask = ['completed', 'cancelled'].includes(
-      String(task.status || '').toLowerCase(),
-    );
-    if (isPartnerOfferTask(task) && !isTerminalTask) {
-      try {
-        const isUnassignedOpenTask =
-          task.status === 'open' &&
-          !task.assigneeId &&
-          !task.assigneeUid &&
-          !task.partnerId &&
-          !task.partnerUid;
-        if (isUnassignedOpenTask && !hasBookNowOfferStarted(task.assignmentOffer)) {
-          await BookNowAutoAssignService.dispatchBookNowOffers(task);
-          const refreshedTask = await Task.findById(taskId).lean();
-          if (refreshedTask) {
-            task = refreshedTask as unknown as ITask;
-          }
-        }
-        const savedDispatchLogs = Array.isArray(task.dispatchLogs)
-          ? task.dispatchLogs
-          : [];
-        const hasUnstagedEligiblePartner = savedDispatchLogs.some((area) =>
-          area.candidates.some(
-            (candidate) =>
-              candidate.status !== 'ineligible' &&
-              candidate.partnerUid &&
-              !candidate.dispatchStage,
-          ),
-        );
-        const refreshTeamHourlyCandidateStages =
-          isHourlyCleaningAssistTask(task) &&
-          await BookNowAutoAssignService.isExcludedCustomer(task);
-
-        // Team-posted Hourly Helper candidates are previews; retag saved candidates
-        // from the current Hourly rules without rescanning all partner profiles.
-        if (refreshTeamHourlyCandidateStages) {
-          task.dispatchLogs =
-            await BookNowAutoAssignService.refreshTeamHourlyDispatchPreview(
-              task,
-              savedDispatchLogs,
-            );
-          task.dispatchProgress =
-            BookNowAutoAssignService.refreshDispatchProgressCounts(
-              task.dispatchProgress,
-              task.dispatchLogs,
-            );
-        } else if (savedDispatchLogs.length > 0 && !hasUnstagedEligiblePartner) {
-          task.dispatchProgress = BookNowAutoAssignService.refreshDispatchProgressCounts(
-            task.dispatchProgress,
-            savedDispatchLogs,
-          );
-        } else if (isUnassignedOpenTask) {
-          const eligiblePartners = await BookNowAutoAssignService.findEligiblePartners(task);
-          const dispatchLogs = await BookNowAutoAssignService.buildDispatchLog(task);
-          const mergedDispatchLogs = BookNowAutoAssignService.mergeEligiblePartnersIntoDispatchLog(
-            task,
-            dispatchLogs,
-            eligiblePartners,
-          );
-          task.dispatchLogs = await BookNowAutoAssignService.assignDispatchStages(
-            task,
-            mergedDispatchLogs,
-            eligiblePartners,
-          );
-          task.dispatchProgress = BookNowAutoAssignService.refreshDispatchProgressCounts(
-            task.dispatchProgress,
-            task.dispatchLogs,
-          );
-        }
-      } catch (err) {
-        logger.warn('Failed to build task-detail eligible partner list', { taskId, error: err });
       }
     }
 
@@ -1510,18 +1448,25 @@ export class TaskService {
         taskDetails.onTheWayAt = requestedAt;
       }
 
-      const storedLocation = await TaskLiveLocation.findOne({ taskId: task._id })
-        .select('lat lng recordedAt journeyStartedLocation')
-        .lean();
-      if (storedLocation) {
-        taskDetails.partnerLocation = {
-          lat: storedLocation.lat,
-          lng: storedLocation.lng,
-          recordedAt: storedLocation.recordedAt,
-        };
-        if (storedLocation.journeyStartedLocation) {
-          taskDetails.journeyStartedLocation = storedLocation.journeyStartedLocation;
+      try {
+        const storedLocation = await TaskLiveLocation.findOne({ taskId: task._id })
+          .select('lat lng recordedAt journeyStartedLocation')
+          .lean();
+        if (storedLocation) {
+          taskDetails.partnerLocation = {
+            lat: storedLocation.lat,
+            lng: storedLocation.lng,
+            recordedAt: storedLocation.recordedAt,
+          };
+          if (storedLocation.journeyStartedLocation) {
+            taskDetails.journeyStartedLocation = storedLocation.journeyStartedLocation;
+          }
         }
+      } catch (error) {
+        logger.warn('Failed to load optional task journey location', {
+          taskId,
+          error: error instanceof Error ? error.message : String(error),
+        });
       }
     } else {
       const taskDetails = task as unknown as Record<string, unknown>;
