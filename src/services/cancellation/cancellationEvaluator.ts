@@ -9,6 +9,7 @@ import type {
   HourlyCancellationResult,
   CancellationReasonCode,
   CancellationSettlement,
+  HourlyCancellationPolicy,
 } from './cancellationTypes';
 
 const MS_PER_MINUTE = 60_000;
@@ -117,6 +118,10 @@ function postArrivalFeePaise(ctx: HourlyCancellationContext): number {
  */
 export function evaluateHourlyCancellation(
   ctx: HourlyCancellationContext,
+  policy: HourlyCancellationPolicy = {
+    freeWindowMinutes: HOURLY_CANCELLATION_POLICY.FREE_WINDOW_MINUTES,
+    lateCancellationFeePaise: HOURLY_CANCELLATION_POLICY.LATE_CANCEL_FEE_PAISE,
+  },
 ): HourlyCancellationResult {
   const paid = Math.max(0, Math.trunc(ctx.paidAmountPaise));
   const firstHour = Math.max(0, Math.trunc(ctx.firstHourRatePaise));
@@ -228,7 +233,7 @@ export function evaluateHourlyCancellation(
     }
 
     const mins = minutesUntilStart(normalized.scheduledAt, normalized.cancelledAt);
-    if (mins > HOURLY_CANCELLATION_POLICY.FREE_WINDOW_MINUTES) {
+    if (mins > policy.freeWindowMinutes) {
       return allowed(
         'FREE_CANCEL',
         'Cancelled outside the late-cancellation window',
@@ -241,7 +246,7 @@ export function evaluateHourlyCancellation(
       'LATE_FLAT_FEE',
       'Cancelled within the late-cancellation window',
       paid,
-      HOURLY_CANCELLATION_POLICY.LATE_CANCEL_FEE_PAISE,
+      policy.lateCancellationFeePaise,
     );
   }
 

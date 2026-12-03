@@ -117,6 +117,7 @@ export type PricingSubcategory = {
   id: string;
   name: string;
   categoryId: string;
+  categorySlug?: string;
   sectionId?: string;
   minOrderValue?: number;
 };
@@ -489,6 +490,7 @@ export class LocationPricingService {
             id: service.serviceId,
             name: service.label,
             categoryId: String(category._id),
+            categorySlug: category.slug,
             minOrderValue: category.minOrderValue || 0,
             ...(service.sectionId ? { sectionId: service.sectionId } : {}),
           }];
@@ -522,6 +524,7 @@ export class LocationPricingService {
             id: category.slug,
             name: displayName,
             categoryId: String(category._id),
+            categorySlug: category.slug,
             minOrderValue: category.minOrderValue || 0,
           }],
         };
@@ -539,6 +542,7 @@ export class LocationPricingService {
             id: 'hourly-helper',
             name: 'Hourly Based Work',
             categoryId: String(hourlyInDb._id),
+            categorySlug: hourlyInDb.slug,
             minOrderValue: hourlyInDb.minOrderValue || 0,
           }],
         });

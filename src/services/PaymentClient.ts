@@ -20,6 +20,58 @@ export class PaymentClient {
     });
   }
 
+  static async getCancellationPolicy(): Promise<{
+    success: boolean;
+    policy?: {
+      revision: number;
+      hourly: {
+        freeWindowMinutes: number;
+        lateCancellationFeeRupees: number;
+      };
+    };
+    error?: string;
+  }> {
+    try {
+      if (!this.baseURL || !this.serviceAuthToken) this.initialize();
+      const response = await axios.get(
+        `${this.baseURL}/api/v1/fees/cancellation-policy`,
+        {
+          headers: {
+            'X-Service-Auth': this.serviceAuthToken,
+            'X-Service-Name': 'task-service',
+          },
+          timeout: 15000,
+        },
+      );
+      if (!response.data?.success || !response.data?.policy) {
+        return {
+          success: false,
+          error: response.data?.error || 'Cancellation policy is unavailable',
+        };
+      }
+      return { success: true, policy: response.data.policy };
+    } catch (error) {
+      if (axios.isAxiosError(error)) {
+        const ax = error as AxiosError<{ error?: string }>;
+        logger.error('[PaymentClient.getCancellationPolicy] Request failed', {
+          httpStatus: ax.response?.status,
+          message: ax.message,
+        });
+        return {
+          success: false,
+          error: ax.response?.data?.error || ax.message,
+        };
+      }
+      logger.error('[PaymentClient.getCancellationPolicy] Request failed', {
+        error: error instanceof Error ? error.message : String(error),
+      });
+      return {
+        success: false,
+        error: error instanceof Error ? error.message : 'Cancellation policy is unavailable',
+      };
+    }
+  }
+
   /**
    * Create Book Now escrow (no performer until ops assigns)
    */

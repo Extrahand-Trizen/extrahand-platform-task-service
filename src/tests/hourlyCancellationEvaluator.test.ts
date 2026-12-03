@@ -411,6 +411,14 @@ function testOneHourBookingNoShowFullFee() {
   assert.strictEqual(result.refundRequired, false);
 }
 
+function testPublishedHourlyCancellationPolicyIsApplied() {
+  const result = evaluateHourlyCancellation(baseCtx(), {
+    freeWindowMinutes: 300,
+    lateCancellationFeePaise: 6200,
+  });
+  assertAllowedMoney(result, PAID_2H, 6200, 'LATE_FLAT_FEE');
+}
+
 testUnpaidDenied();
 testAlreadyCancelledDenied();
 testCompletedDenied();
@@ -432,5 +440,6 @@ testSystemBeforeArrivalNoFee();
 testOnTheWayUsesTimeWindowNotArrival();
 testAssignedBookingStillEvaluates();
 testOneHourBookingNoShowFullFee();
+testPublishedHourlyCancellationPolicyIsApplied();
 
 console.log('hourlyCancellationEvaluator.test.ts: all tests passed');

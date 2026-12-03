@@ -151,6 +151,46 @@ export class ProfileUtils {
     return null;
   }
 
+  static async getProfileIdentifiersByPhoneSearch(search: string): Promise<string[]> {
+    const digits = String(search || '').replace(/\D/g, '');
+    if (digits.length < 7) return [];
+
+    const phonePattern = new RegExp(digits.split('').join('\\D*'));
+    const profiles = await ProfileUtils.collection
+      .find({
+        $or: [
+          { phone: phonePattern },
+          { phoneNumber: phonePattern },
+          { mobile: phonePattern },
+        ],
+      })
+      .project({ _id: 1, uid: 1 })
+      .toArray();
+
+    return Array.from(
+      new Set(
+        profiles.flatMap((profile: any) =>
+          [profile.uid, profile._id?.toString()]
+            .map((value) => String(value || '').trim())
+            .filter(Boolean),
+        ),
+      ),
+    );
+  }
+
+  static async getExistingProfileIds(profileIds: string[]): Promise<Set<string>> {
+    const objectIds = profileIds
+      .filter((id) => mongoose.isValidObjectId(id))
+      .map((id) => new mongoose.Types.ObjectId(id));
+    if (objectIds.length === 0) return new Set();
+
+    const profiles = await ProfileUtils.collection
+      .find({ _id: { $in: objectIds } })
+      .project({ _id: 1 })
+      .toArray();
+    return new Set(profiles.map((profile: any) => String(profile._id)));
+  }
+
   /**
    * Batch fetch profiles by an array of ObjectIds.
    * Returns a Map keyed by profileId.toString() → profile document.

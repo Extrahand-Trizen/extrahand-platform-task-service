@@ -74,6 +74,11 @@ router.post(
   asyncHandler(BookingController.confirmPayment),
 );
 router.post(
+  '/:orderId/cancel-item/quote',
+  authMiddleware,
+  asyncHandler(BookingController.quoteOrderItemCancellation),
+);
+router.post(
   '/:orderId/cancel-item',
   authMiddleware,
   asyncHandler(BookingController.cancelOrderItem),

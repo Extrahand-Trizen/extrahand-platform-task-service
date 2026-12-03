@@ -6,11 +6,17 @@
  */
 
 import logger from '../../config/logger';
-import { BadRequestError, ForbiddenError, NotFoundError } from '../../errors/AppError';
+import {
+  BadRequestError,
+  ForbiddenError,
+  NotFoundError,
+  ServiceUnavailableError,
+} from '../../errors/AppError';
 import BookingItem from '../../models/BookingItem';
 import BookingOrder, { type IBookingOrder } from '../../models/BookingOrder';
 import Task from '../../models/Task';
 import { abandonUnpaidBookingOrder } from '../bookingAbandonUnpaid';
+import { PaymentClient } from '../PaymentClient';
 import {
   buildHourlyCancellationContext,
   isHourlyBookingFromHints,
@@ -200,7 +206,20 @@ export async function cancelHourlyBooking(
     helperAssigned,
   });
 
-  const result = evaluateHourlyCancellation(context);
+  const policyResponse = await PaymentClient.getCancellationPolicy();
+  if (!policyResponse.success || !policyResponse.policy) {
+    throw new ServiceUnavailableError(
+      policyResponse.error || 'Cancellation policy is unavailable; try again later',
+      'CANCELLATION_POLICY_UNAVAILABLE',
+    );
+  }
+  const result = evaluateHourlyCancellation(context, {
+    freeWindowMinutes: policyResponse.policy.hourly.freeWindowMinutes,
+    lateCancellationFeePaise: Math.round(
+      policyResponse.policy.hourly.lateCancellationFeeRupees * 100,
+    ),
+  });
+  result.policyRevision = policyResponse.policy.revision;
 
   logger.info('Hourly cancellation: evaluated (no payment yet)', {
     orderId,

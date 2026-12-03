@@ -54,6 +54,11 @@ export type CancellationSettlement = {
   platformRetainedAmountPaise: number;
 };
 
+export type HourlyCancellationPolicy = {
+  freeWindowMinutes: number;
+  lateCancellationFeePaise: number;
+};
+
 export type HourlyCancellationContext = {
   /** Captured amount for this booking, paise. */
   paidAmountPaise: number;
@@ -82,6 +87,7 @@ export type HourlyCancellationResult = {
   customerFeePaise: number;
   settlement: CancellationSettlement;
   refundRequired: boolean;
+  policyRevision?: number;
 };
 
 /** Persisted on BookingOrder for idempotency / disputes (written in later phases). */

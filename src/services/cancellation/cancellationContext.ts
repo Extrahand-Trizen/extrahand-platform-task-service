@@ -217,6 +217,7 @@ export function toHourlyCancellationResult(
     customerFeePaise: persisted.customerFeePaise,
     settlement: persisted.settlement,
     refundRequired: persisted.refundRequired,
+    policyRevision: persisted.policyRevision,
   };
 }
 

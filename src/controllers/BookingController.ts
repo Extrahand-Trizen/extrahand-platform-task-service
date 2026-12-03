@@ -613,6 +613,25 @@ export class BookingController {
       taskId,
       user.uid,
       req.body?.reason,
+      req.body?.confirmCategoryCancellation === true,
+    );
+    res.json({ success: true, data });
+  }
+
+  static async quoteOrderItemCancellation(req: AuthenticatedRequest, res: Response): Promise<void> {
+    const user = req.user;
+    if (!user?.uid) {
+      res.status(401).json({ success: false, error: 'Authentication required' });
+      return;
+    }
+    const taskId = String(req.body?.taskId || '').trim();
+    if (!taskId) {
+      throw new BadRequestError('taskId is required');
+    }
+    const data = await BookingService.quoteBookingItemCancellation(
+      req.params.orderId,
+      taskId,
+      user.uid,
     );
     res.json({ success: true, data });
   }

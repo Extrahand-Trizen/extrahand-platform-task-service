@@ -3,7 +3,7 @@ import mongoose from 'mongoose';
 import Task, { type ITask } from '../models/Task';
 import BookingOrder, { type BookingRefundFollowUpStatus } from '../models/BookingOrder';
 import { buildOriginalScheduleFields, buildRescheduleHistoryEntry } from '../models/rescheduleHistory';
-import BookingItem from '../models/BookingItem';
+import BookingItem, { type IBookingItem } from '../models/BookingItem';
 import ServiceQuotation from '../models/ServiceQuotation';
 import ServiceCategory from '../models/ServiceCategory';
 import BookNowHubSection from '../models/BookNowHubSection';
@@ -62,6 +62,8 @@ import {
 } from '../utils/hourlyBookingGuards';
 import {
   assertBookNowFixedPriceMinimumCheckout,
+  isLineExemptFromMinimum,
+  resolveEffectiveCategoryMinimum,
   type CategoryMinimumConfig,
 } from '../utils/bookNowFixedPriceMinimum';
 import { BookNowAvailabilityService } from './BookNowAvailabilityService';
@@ -725,17 +727,96 @@ export class BookingService {
     const searchRegex = search
       ? new RegExp(search.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i')
       : undefined;
+    const phoneSearch =
+      Boolean(search && /^[+()\d\s-]+$/.test(search) && search.replace(/\D/g, '').length >= 7);
+    const phoneMatchCustomerIds = search
+      ? await ProfileUtils.getProfileIdentifiersByPhoneSearch(search)
+      : [];
+    const phoneMatchProfileObjectIds = phoneMatchCustomerIds.filter((id) =>
+      mongoose.isValidObjectId(id),
+    );
     const itemFilter: Record<string, unknown> = {
       refundFollowUpStatus: 'pending_admin',
     };
     const pendingItemOrderIds = await BookingItem.distinct('orderId', {
       refundFollowUpStatus: 'pending_admin',
     });
+    const pendingBookingItemIds = (
+      await BookingItem.distinct('_id', { refundFollowUpStatus: 'pending_admin' })
+    ).map((id) => String(id));
+    const [teamPostedItemIds, customerPostedItemIds, itemsWithUnspecifiedPoster] = params.postedBy
+      ? await Promise.all([
+          Task.distinct('bookingItemId', {
+            bookingItemId: { $in: pendingBookingItemIds },
+            isTeamPosted: true,
+          }),
+          Task.distinct('bookingItemId', {
+            bookingItemId: { $in: pendingBookingItemIds },
+            isTeamPosted: false,
+          }),
+          Task.find({
+            bookingItemId: { $in: pendingBookingItemIds },
+            isTeamPosted: { $exists: false },
+          })
+            .select('bookingItemId requesterId')
+            .lean(),
+        ])
+      : [[], [], []];
+    const teamPostedItemIdSet = new Set(teamPostedItemIds.map(String));
+    const customerPostedItemIdSet = new Set(customerPostedItemIds.map(String));
+    const fallbackProfileIds = itemsWithUnspecifiedPoster
+      .map((task) => String(task.requesterId || '').trim())
+      .filter(Boolean);
+    const existingFallbackProfileIds = params.postedBy
+      ? await ProfileUtils.getExistingProfileIds(fallbackProfileIds)
+      : new Set<string>();
+    const fallbackTeamPostedItemIdSet = new Set<string>();
+    const fallbackCustomerPostedItemIdSet = new Set<string>();
+    for (const task of itemsWithUnspecifiedPoster) {
+      const itemId = String(task.bookingItemId || '').trim();
+      if (!itemId) continue;
+      if (existingFallbackProfileIds.has(String(task.requesterId || ''))) {
+        fallbackCustomerPostedItemIdSet.add(itemId);
+      } else {
+        fallbackTeamPostedItemIdSet.add(itemId);
+      }
+    }
+    for (const itemId of fallbackTeamPostedItemIdSet) {
+      teamPostedItemIdSet.add(itemId);
+    }
+    for (const itemId of fallbackCustomerPostedItemIdSet) {
+      customerPostedItemIdSet.add(itemId);
+    }
+    const genericFallbackProfileIds = params.postedBy
+      ? await Task.distinct('requesterId', {
+          status: 'cancelled',
+          cancellationRefundStatus: 'pending_admin',
+          $or: [
+            { bookingOrderId: { $exists: false } },
+            { bookingOrderId: null },
+            { bookingOrderId: '' },
+          ],
+          isTeamPosted: { $exists: false },
+        })
+      : [];
+    const existingGenericFallbackProfileIds = params.postedBy
+      ? await ProfileUtils.getExistingProfileIds(
+          genericFallbackProfileIds.map((id) => String(id || '').trim()),
+        )
+      : new Set<string>();
     const creatorFilter =
       params.postedBy === 'team_member'
-        ? { operationsCreated: true }
+        ? {
+            $or: [
+              { operationsCreated: true },
+              { operationsCreatedBy: { $exists: true, $nin: ['', null] } },
+            ],
+          }
         : params.postedBy === 'customer'
-          ? { operationsCreated: { $ne: true } }
+          ? {
+              operationsCreated: { $ne: true },
+              operationsCreatedBy: { $in: [null, ''] },
+            }
           : {};
     const matchingItemOrderIds = params.postedBy
       ? await BookingOrder.distinct('orderId', {
@@ -744,19 +825,48 @@ export class BookingService {
         })
       : pendingItemOrderIds;
     if (params.postedBy) {
-      itemFilter.orderId = { $in: matchingItemOrderIds };
+      itemFilter.$or =
+        params.postedBy === 'team_member'
+          ? [
+              {
+                orderId: { $in: matchingItemOrderIds },
+                _id: { $nin: [...customerPostedItemIdSet] },
+              },
+              { _id: { $in: [...teamPostedItemIdSet] } },
+            ]
+          : [
+              {
+                orderId: { $in: matchingItemOrderIds },
+                _id: { $nin: [...teamPostedItemIdSet] },
+              },
+              { _id: { $in: [...customerPostedItemIdSet] } },
+            ];
     }
     if (searchRegex) {
+      const customerIdentityFilter = phoneSearch
+        ? [{ customerUid: { $in: phoneMatchCustomerIds } }]
+        : [
+            { customerUid: searchRegex },
+            ...(phoneMatchCustomerIds.length > 0
+              ? [{ customerUid: { $in: phoneMatchCustomerIds } }]
+              : []),
+          ];
       const customerOrderIds = await BookingOrder.distinct('orderId', {
-        orderId: { $in: matchingItemOrderIds },
-        customerUid: searchRegex,
+        orderId: { $in: pendingItemOrderIds },
+        $or: customerIdentityFilter,
       });
-      itemFilter.$or = [
-        { orderId: searchRegex },
-        { orderId: { $in: customerOrderIds } },
-        { 'skuSnapshot.name': searchRegex },
-        { 'skuSnapshot.slug': searchRegex },
-        { refundFollowUpError: searchRegex },
+      itemFilter.$and = [
+        {
+          $or: phoneSearch
+            ? [{ orderId: { $in: customerOrderIds } }]
+            : [
+                { orderId: searchRegex },
+                { orderId: { $in: customerOrderIds } },
+                { 'skuSnapshot.name': searchRegex },
+                { 'skuSnapshot.slug': searchRegex },
+                { refundFollowUpError: searchRegex },
+              ],
+        },
       ];
     }
 
@@ -768,11 +878,20 @@ export class BookingService {
         : {}),
     };
     if (searchRegex) {
-      orderFilter.$or = [
-        { orderId: searchRegex },
-        { customerUid: searchRegex },
-        { serviceType: searchRegex },
-        { refundFollowUpError: searchRegex },
+      orderFilter.$and = [
+        {
+          $or: phoneSearch
+            ? [{ customerUid: { $in: phoneMatchCustomerIds } }]
+            : [
+                { orderId: searchRegex },
+                { customerUid: searchRegex },
+                ...(phoneMatchCustomerIds.length > 0
+                  ? [{ customerUid: { $in: phoneMatchCustomerIds } }]
+                  : []),
+                { serviceType: searchRegex },
+                { refundFollowUpError: searchRegex },
+              ],
+        },
       ];
     }
 
@@ -785,18 +904,66 @@ export class BookingService {
         { bookingOrderId: '' },
       ],
       ...(params.postedBy === 'team_member'
-        ? { operationsCreated: true }
+        ? {
+            $and: [
+              {
+                $or: [
+                  { isTeamPosted: true },
+                  {
+                    isTeamPosted: { $exists: false },
+                    requesterId: { $nin: [...existingGenericFallbackProfileIds] },
+                  },
+                ],
+              },
+            ],
+          }
         : params.postedBy === 'customer'
-          ? { operationsCreated: { $ne: true } }
+          ? {
+              $and: [
+                {
+                  $or: [
+                    { isTeamPosted: false },
+                    {
+                      isTeamPosted: { $exists: false },
+                      requesterId: { $in: [...existingGenericFallbackProfileIds] },
+                    },
+                  ],
+                },
+              ],
+            }
           : {}),
     };
     if (searchRegex) {
       taskFilter.$and = [
+        ...(Array.isArray(taskFilter.$and) ? taskFilter.$and : []),
         {
-          $or: [
-            { title: searchRegex },
-            { requesterUid: searchRegex },
-          ],
+          $or: phoneSearch
+            ? [
+                { requesterUid: { $in: phoneMatchCustomerIds } },
+                {
+                  requesterId: {
+                    $in: phoneMatchProfileObjectIds.map(
+                      (id) => new mongoose.Types.ObjectId(id),
+                    ),
+                  },
+                },
+              ]
+            : [
+                { title: searchRegex },
+                { requesterUid: searchRegex },
+                ...(phoneMatchCustomerIds.length > 0
+                  ? [
+                      { requesterUid: { $in: phoneMatchCustomerIds } },
+                      {
+                        requesterId: {
+                          $in: phoneMatchProfileObjectIds.map(
+                            (id) => new mongoose.Types.ObjectId(id),
+                          ),
+                        },
+                      },
+                    ]
+                  : []),
+              ],
         },
       ];
     }
@@ -829,25 +996,33 @@ export class BookingService {
         )
         .lean(),
       Task.find({ _id: { $in: taskIds } })
-        .select('_id title')
+        .select('_id title isTeamPosted')
         .lean(),
     ]);
     const orderById = new Map(relatedOrders.map((order) => [order.orderId, order]));
-    const taskById = new Map(itemTasks.map((task) => [String(task._id), task.title]));
+    const taskById = new Map(itemTasks.map((task) => [String(task._id), task]));
 
     const rows = [
       ...items.map((item) => {
         const order = orderById.get(item.orderId);
         const taskId = item.taskId ? String(item.taskId) : undefined;
+        const task = taskId ? taskById.get(taskId) : undefined;
         const occurredAt = item.cancelledAt || item.updatedAt || item.createdAt;
         return {
           id: String(item._id),
           bookingOrderId: item.orderId,
           bookingItemId: String(item._id),
           taskId,
-          taskTitle: taskId ? taskById.get(taskId) : undefined,
+          taskTitle: task?.title,
           customerUid: order?.customerUid,
-          postedBy: order?.operationsCreated ? 'team_member' : 'customer',
+          postedBy:
+            typeof task?.isTeamPosted === 'boolean'
+              ? task.isTeamPosted
+                ? 'team_member'
+                : 'customer'
+              : order?.operationsCreated || order?.operationsCreatedBy
+                ? 'team_member'
+                : 'customer',
           teamMemberId: order?.operationsCreatedBy,
           serviceName: item.skuSnapshot?.name || item.skuSnapshot?.slug || 'Book Now service',
           serviceAmount: item.lineTotal,
@@ -860,7 +1035,7 @@ export class BookingService {
         id: `order:${order.orderId}`,
         bookingOrderId: order.orderId,
         customerUid: order.customerUid,
-        postedBy: order.operationsCreated ? 'team_member' : 'customer',
+        postedBy: order.operationsCreated || order.operationsCreatedBy ? 'team_member' : 'customer',
         teamMemberId: order.operationsCreatedBy,
         serviceName: order.serviceType || order.bookingKind || 'Booking',
         serviceAmount: order.total,
@@ -873,7 +1048,7 @@ export class BookingService {
         taskId: String(task._id),
         taskTitle: task.title,
         customerUid: task.requesterUid,
-        postedBy: task.operationsCreated ? 'team_member' : 'customer',
+        postedBy: task.operationsCreated || task.isTeamPosted ? 'team_member' : 'customer',
         serviceName: task.title || 'Cancelled work',
         serviceAmount: task.budget?.amount,
         occurredAt: task.cancelledAt?.toISOString() || task.updatedAt?.toISOString(),
@@ -4854,11 +5029,146 @@ export class BookingService {
     };
   }
 
+  private static async getCategoryCancellationContext(
+    orderItems: IBookingItem[],
+    targetItem: IBookingItem,
+  ) {
+    const taskIds = orderItems
+      .map((item) => item.taskId)
+      .filter((taskId): taskId is NonNullable<typeof taskId> => Boolean(taskId));
+    const tasks = await Task.find({ _id: { $in: taskIds } })
+      .select({ status: 1, categorySlug: 1 })
+      .lean();
+    const taskById = new Map(tasks.map((task) => [String(task._id), task]));
+    const getItemCategorySlug = (item: IBookingItem) =>
+      item.skuSnapshot?.categorySlug ||
+      (item.taskId ? taskById.get(String(item.taskId))?.categorySlug : undefined) ||
+      '';
+    const targetCategorySlug = getItemCategorySlug(targetItem);
+    if (!targetCategorySlug) return null;
+
+    const category = resolveParentCategory(targetCategorySlug);
+    const categoryItems = orderItems.filter(
+      (item) =>
+        item.status !== 'cancelled' &&
+        resolveParentCategory(getItemCategorySlug(item)).slug === category.slug,
+    );
+    if (categoryItems.length === 0) return null;
+
+    const categorySlugs = Array.from(
+      new Set([category.slug, ...categoryItems.map(getItemCategorySlug).filter(Boolean)]),
+    );
+    const [categoryDocs, hubDocs] = await Promise.all([
+      ServiceCategory.find({ slug: { $in: categorySlugs } })
+        .select({ slug: 1, name: 1, minOrderValue: 1 })
+        .lean(),
+      BookNowHubSection.find({ slug: { $in: categorySlugs } })
+        .select({ slug: 1, title: 1, minOrderValue: 1 })
+        .lean(),
+    ]);
+
+    const parentCategoryDoc = categoryDocs.find((doc) => doc.slug === category.slug);
+    const parentHubDoc = hubDocs.find((doc) => doc.slug === category.slug);
+    const childCategoryDoc = categoryDocs.find(
+      (doc) =>
+        resolveParentCategory(doc.slug).slug === category.slug &&
+        typeof doc.minOrderValue === 'number',
+    );
+    const configuredMinimum =
+      typeof parentHubDoc?.minOrderValue === 'number'
+        ? parentHubDoc.minOrderValue
+        : typeof parentCategoryDoc?.minOrderValue === 'number'
+          ? parentCategoryDoc.minOrderValue
+          : childCategoryDoc?.minOrderValue;
+    const minimumConfig: CategoryMinimumConfig = {
+      categoryId: parentCategoryDoc
+        ? String(parentCategoryDoc._id)
+        : childCategoryDoc
+          ? String(childCategoryDoc._id)
+          : undefined,
+      categorySlug: category.slug,
+      categoryName: parentHubDoc?.title || parentCategoryDoc?.name || category.label,
+      minOrderValue: configuredMinimum,
+      hasExplicitConfig: typeof configuredMinimum === 'number',
+    };
+    const isExemptCategory = categoryItems.every((item) =>
+      isLineExemptFromMinimum({
+        lineTotal: item.lineTotal,
+        categorySlug: getItemCategorySlug(item),
+      }),
+    );
+    const minimumBookingPrice = resolveEffectiveCategoryMinimum(
+      minimumConfig,
+      isExemptCategory ? 0 : undefined,
+    );
+    const remainingCategorySubtotal = categoryItems
+      .filter((item) => String(item._id) !== String(targetItem._id))
+      .reduce((total, item) => total + item.lineTotal, 0);
+    const requiresConfirmation =
+      !isExemptCategory &&
+      remainingCategorySubtotal > 0 &&
+      remainingCategorySubtotal < minimumBookingPrice;
+    const cancellableItems = categoryItems.filter((item) => {
+      const task = item.taskId ? taskById.get(String(item.taskId)) : undefined;
+      return task?.status === 'open' || task?.status === 'assigned';
+    });
+
+    return {
+      categoryName: minimumConfig.categoryName,
+      minimumBookingPrice,
+      remainingCategorySubtotal,
+      requiresConfirmation,
+      cancellableItems,
+      blockedServiceCount: categoryItems.length - cancellableItems.length,
+    };
+  }
+
+  static async quoteBookingItemCancellation(
+    orderId: string,
+    taskId: string,
+    customerUid: string,
+  ) {
+    const order = await BookingOrder.findOne({ orderId });
+    if (!order) throw new NotFoundError('Booking not found');
+    if (order.customerUid !== customerUid) throw new ForbiddenError('Not your booking');
+    if (['cancelled', 'refunded'].includes(order.status)) {
+      throw new BadRequestError(`Cannot cancel booking in status ${order.status}`);
+    }
+
+    const items = await BookingItem.find({ orderId });
+    const item =
+      items.find((candidate) => String(candidate._id) === String(taskId)) ||
+      items.find((candidate) => String(candidate.taskId) === String(taskId));
+    if (!item) throw new NotFoundError('Service not found in this booking');
+    if (item.status === 'cancelled') {
+      throw new BadRequestError('This service is already cancelled');
+    }
+    const task = await Task.findById(item.taskId || taskId);
+    if (!task) throw new NotFoundError('Task not found');
+    if (task.status !== 'open' && task.status !== 'assigned') {
+      throw new BadRequestError('This service can no longer be cancelled');
+    }
+
+    const categoryContext = await BookingService.getCategoryCancellationContext(items, item);
+    return {
+      requiresCategoryCancellationConfirmation:
+        categoryContext?.requiresConfirmation ?? false,
+      isWholeCategoryCancellation: categoryContext?.requiresConfirmation ?? false,
+      categoryName: categoryContext?.categoryName,
+      minimumBookingPrice: categoryContext?.minimumBookingPrice,
+      remainingCategorySubtotal: categoryContext?.remainingCategorySubtotal,
+      cancellableServiceCount: categoryContext?.cancellableItems.length,
+      blockedServiceCount: categoryContext?.blockedServiceCount,
+    };
+  }
+
   static async cancelBookingItem(
     orderId: string,
     taskId: string,
     customerUid: string,
     reason?: string,
+    confirmCategoryCancellation = false,
+    skipCategoryMinimumCheck = false,
   ) {
     const order = await BookingOrder.findOne({ orderId });
     if (!order) throw new NotFoundError('Booking not found');
@@ -4891,6 +5201,66 @@ export class BookingService {
     if (!task) throw new NotFoundError('Task not found');
     if (task.status !== 'open' && task.status !== 'assigned') {
       throw new BadRequestError('This service can no longer be cancelled');
+    }
+
+    if (!skipCategoryMinimumCheck) {
+      const categoryContext = await BookingService.getCategoryCancellationContext(items, item);
+      if (
+        categoryContext?.requiresConfirmation &&
+        !confirmCategoryCancellation
+      ) {
+        return {
+          requiresCategoryCancellationConfirmation: true,
+          isWholeCategoryCancellation: true,
+          categoryName: categoryContext.categoryName,
+          minimumBookingPrice: categoryContext.minimumBookingPrice,
+          remainingCategorySubtotal: categoryContext.remainingCategorySubtotal,
+          cancellableServiceCount: categoryContext.cancellableItems.length,
+          blockedServiceCount: categoryContext.blockedServiceCount,
+        };
+      }
+
+      if (
+        confirmCategoryCancellation &&
+        categoryContext?.requiresConfirmation &&
+        categoryContext
+      ) {
+        const cancelledServices: unknown[] = [];
+        const failedServices: Array<{ taskId: string; error: string }> = [];
+        let refundPendingCount = 0;
+        for (const categoryItem of categoryContext.cancellableItems) {
+          if (!categoryItem.taskId) continue;
+          try {
+            const result = await BookingService.cancelBookingItem(
+              orderId,
+              String(categoryItem.taskId),
+              customerUid,
+              reason,
+              true,
+              true,
+            );
+            cancelledServices.push(result);
+            if ('refundPending' in result && result.refundPending) {
+              refundPendingCount += 1;
+            }
+          } catch (error) {
+            failedServices.push({
+              taskId: String(categoryItem.taskId),
+              error: error instanceof Error ? error.message : 'Cancellation failed',
+            });
+          }
+        }
+        return {
+          categoryCancellation: true,
+          isWholeCategoryCancellation: true,
+          categoryName: categoryContext.categoryName,
+          cancelledServices,
+          refundPendingCount,
+          failedServices,
+          blockedServiceCount: categoryContext.blockedServiceCount,
+          partialFailure: failedServices.length > 0,
+        };
+      }
     }
 
     const remainingActive = items.filter(

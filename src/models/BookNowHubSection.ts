@@ -14,6 +14,7 @@ export interface IBookNowHubSection extends Document {
   slug: string;
   title: string;
   iconKey?: string;
+  minOrderValue?: number;
   sortOrder: number;
   services: IBookNowHubServiceItem[];
   isActive: boolean;
@@ -38,6 +39,7 @@ const BookNowHubSectionSchema = new Schema<IBookNowHubSection>(
   {
     slug: { type: String, required: true, trim: true, lowercase: true, index: true },
     title: { type: String, required: true, trim: true },
+    minOrderValue: { type: Number, min: 0 },
     iconKey: { type: String, trim: true, default: '' },
     sortOrder: { type: Number, default: 0 },
     services: { type: [BookNowHubServiceItemSchema], default: [] },
