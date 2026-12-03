@@ -3437,9 +3437,83 @@ export class BookingService {
         packageSlug: item.skuSnapshot?.slug,
         taskId: String(item.taskId),
       }));
-    const existingEscrow = await PaymentClient.getEscrowByEscrowId(paymentReference);
+    const existingEscrow = await PaymentClient.getEscrowByEscrowId(
+      paymentReference,
+      order.customerUid,
+    );
     if (paymentReference.startsWith('escrow_') && !existingEscrow) {
       throw new BadRequestError('Could not load the escrow to verify its current booking');
+    }
+    const destinationTaskIds = tasks.map((task) => String(task._id));
+    const destinationHasPaymentConflict = Boolean(
+      order.paidAt ||
+        ['paid', 'assigning', 'assigned'].includes(order.status) ||
+        (order.paymentEscrowId &&
+          order.paymentEscrowId !== existingEscrow?.escrowId) ||
+        (order.razorpayOrderId &&
+          order.razorpayOrderId !== existingEscrow?.razorpayOrderId),
+    );
+    let destinationEscrow: Record<string, any> | null = null;
+    let replaceDestinationEscrowId: string | undefined;
+    if (destinationHasPaymentConflict) {
+      destinationEscrow = order.paymentEscrowId
+        ? await PaymentClient.getEscrowByEscrowId(
+            order.paymentEscrowId,
+            order.customerUid,
+          )
+        : await PaymentClient.getEscrowByBookingOrderId(
+            order.orderId,
+            order.customerUid,
+          );
+      if (
+        !destinationEscrow ||
+        destinationEscrow.escrowId === existingEscrow?.escrowId
+      ) {
+        if (destinationEscrow?.escrowId === existingEscrow?.escrowId) {
+          destinationEscrow = null;
+        } else {
+          throw new ConflictError(
+            'Destination booking payment could not be verified as pending for this customer and task',
+          );
+        }
+      } else {
+        const destinationMetadata =
+          destinationEscrow.metadata &&
+          typeof destinationEscrow.metadata === 'object'
+            ? destinationEscrow.metadata
+            : {};
+        const linkedTaskIds = [
+          String(destinationEscrow.taskId || ''),
+          ...(Array.isArray(destinationMetadata.bookNowLineItems)
+            ? destinationMetadata.bookNowLineItems.map((item: unknown) =>
+                item && typeof item === 'object'
+                  ? String((item as Record<string, unknown>).taskId || '')
+                  : '',
+              )
+            : []),
+        ].filter(Boolean);
+        const paymentData =
+          destinationEscrow.razorpayPaymentData &&
+          typeof destinationEscrow.razorpayPaymentData === 'object'
+            ? destinationEscrow.razorpayPaymentData
+            : {};
+        if (
+          destinationEscrow.posterUid !== order.customerUid ||
+          destinationEscrow.status !== 'pending' ||
+          destinationEscrow.paymentStatus !== 'pending' ||
+          destinationEscrow.refundedAt ||
+          Number(paymentData.amount_refunded || 0) > 0 ||
+          destinationEscrow.currency?.toUpperCase() !== 'INR' ||
+          !linkedTaskIds.some((id) => destinationTaskIds.includes(id)) ||
+          (destinationEscrow.bookingOrderId &&
+            destinationEscrow.bookingOrderId !== order.orderId)
+        ) {
+          throw new ConflictError(
+            'Destination booking payment is not pending for this customer and task',
+          );
+        }
+        replaceDestinationEscrowId = String(destinationEscrow.escrowId);
+      }
     }
     let sourceOrder: typeof order | null = null;
     if (
@@ -3447,11 +3521,10 @@ export class BookingService {
       existingEscrow?.paymentStatus === 'pending'
     ) {
       if (
-        order.paidAt ||
-        ['paid', 'assigning', 'assigned', 'cancelled', 'refunded'].includes(order.status) ||
-        (order.paymentEscrowId && order.paymentEscrowId !== existingEscrow.escrowId) ||
-        (order.razorpayOrderId &&
-          order.razorpayOrderId !== existingEscrow.razorpayOrderId)
+        ['cancelled', 'refunded'].includes(order.status) ||
+        (destinationHasPaymentConflict && !destinationEscrow &&
+          order.paymentEscrowId &&
+          order.paymentEscrowId !== existingEscrow.escrowId)
       ) {
         throw new ConflictError('Destination booking already has a payment or is not eligible');
       }
@@ -3485,14 +3558,13 @@ export class BookingService {
       if (sourceOrder) {
         if (
           sourceOrder.customerUid !== order.customerUid ||
-          Number(sourceOrder.total) !== Number(order.total) ||
           sourceOrder.paidAt ||
           ['paid', 'assigning', 'assigned', 'cancelled', 'refunded'].includes(sourceOrder.status) ||
           (sourceOrder.paymentEscrowId &&
             sourceOrder.paymentEscrowId !== existingEscrow.escrowId)
         ) {
           throw new ConflictError(
-            'Pending payment can only be moved from an unpaid booking with the same customer and amount',
+            'Pending payment can only be moved from an unpaid booking with the same customer',
           );
         }
         const sourceTasks = await Task.find({ bookingOrderId: sourceOrder.orderId })
@@ -3517,8 +3589,9 @@ export class BookingService {
         taskId: String(tasks[0]._id),
         bookingOrderId: order.orderId,
         posterUid: order.customerUid,
-        amount: Number(order.total),
         linkedByAdminId: params.linkedByAdminId,
+        replaceDestinationEscrowId,
+        destinationTaskIds,
         expectedCurrentBookingOrderId: existingEscrow?.bookingOrderId ?? null,
         expectedCurrentTaskId: existingEscrow?.taskId,
         lineItemTaskIds,
@@ -3533,7 +3606,7 @@ export class BookingService {
           {
             _id: sourceOrder._id,
             customerUid: order.customerUid,
-            total: order.total,
+            total: sourceOrder.total,
             status: { $nin: ['paid', 'assigning', 'assigned', 'cancelled', 'refunded'] },
             $and: [
               { $or: [{ paidAt: { $exists: false } }, { paidAt: null }] },
@@ -3575,6 +3648,7 @@ export class BookingService {
         bookingOrderId: order.orderId,
         posterUid: order.customerUid,
         amount: Number(order.total),
+        verifyAmount: false,
         razorpayPaymentId: paymentReference,
         allowedTaskIds: tasks.map((task) => String(task._id)),
         expectedCustomerEmail: profile.email ? String(profile.email) : undefined,
@@ -3591,6 +3665,7 @@ export class BookingService {
         bookingOrderId: order.orderId,
         posterUid: order.customerUid,
         amount: Number(order.total),
+        verifyAmount: false,
         allowedTaskIds: tasks.map((task) => String(task._id)),
         taskAmount: Number(order.subtotal),
         taskCategory: String(tasks[0].category || ''),
@@ -3641,6 +3716,9 @@ export class BookingService {
       escrowResult.order?.id || escrowResult.escrow.razorpayOrderId;
     if (paymentIsCaptured) {
       order.paidAt = order.paidAt || new Date();
+    } else {
+      order.paidAt = undefined;
+      order.status = 'awaiting_payment';
     }
     await order.save();
 
@@ -4554,6 +4632,12 @@ export class BookingService {
       }
       if (changed) {
         await order.save();
+      }
+      if (order.operationsCreated && order.paidAt && order.paymentEscrowId) {
+        await Task.updateMany(
+          { bookingOrderId: order.orderId, operationsCreated: true },
+          { $set: { operationsPaymentStatus: 'paid' } },
+        );
       }
       const primaryTaskId = existingTasks[0] ? String(existingTasks[0]._id) : params.taskId;
       const targetEscrowId = params.escrowId || order.paymentEscrowId;

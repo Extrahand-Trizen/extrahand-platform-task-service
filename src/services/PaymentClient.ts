@@ -301,6 +301,7 @@ export class PaymentClient {
     bookingOrderId: string;
     posterUid: string;
     amount: number;
+    verifyAmount?: boolean;
     allowedTaskIds?: string[];
     taskAmount?: number;
     taskCategory?: string;
@@ -364,6 +365,7 @@ export class PaymentClient {
     bookingOrderId: string;
     posterUid: string;
     amount: number;
+    verifyAmount?: boolean;
     razorpayPaymentId: string;
     allowedTaskIds?: string[];
     expectedCustomerEmail?: string;
@@ -467,9 +469,10 @@ export class PaymentClient {
     escrowId: string;
     bookingOrderId: string;
     posterUid: string;
-    amount: number;
     taskId: string;
     linkedByAdminId: string;
+    replaceDestinationEscrowId?: string;
+    destinationTaskIds?: string[];
     expectedCurrentBookingOrderId?: string | null;
     expectedCurrentTaskId?: string;
     lineItemTaskIds?: Array<{ packageSlug?: string; taskId: string }>;
@@ -489,9 +492,10 @@ export class PaymentClient {
         {
           bookingOrderId: params.bookingOrderId,
           posterUid: params.posterUid,
-          amount: params.amount,
           taskId: params.taskId,
           linkedByAdminId: params.linkedByAdminId,
+          replaceDestinationEscrowId: params.replaceDestinationEscrowId,
+          destinationTaskIds: params.destinationTaskIds,
           expectedCurrentBookingOrderId: params.expectedCurrentBookingOrderId,
           expectedCurrentTaskId: params.expectedCurrentTaskId,
           lineItemTaskIds: params.lineItemTaskIds,
@@ -645,7 +649,10 @@ export class PaymentClient {
   }
 
   /** Load escrow record by public escrow id (for schedule-row escrowId repair). */
-  static async getEscrowByEscrowId(escrowId: string): Promise<any | null> {
+  static async getEscrowByEscrowId(
+    escrowId: string,
+    posterUid?: string,
+  ): Promise<any | null> {
     try {
       if (!this.baseURL || !this.serviceAuthToken) {
         this.initialize();
@@ -658,6 +665,7 @@ export class PaymentClient {
             'Content-Type': 'application/json',
             'X-Service-Auth': this.serviceAuthToken,
             'X-Service-Name': 'task-service',
+            ...(posterUid ? { 'X-User-Id': posterUid } : {}),
           },
           timeout: 10000,
         },
@@ -674,6 +682,40 @@ export class PaymentClient {
       }
       logger.warn('Failed to get escrow by escrow id', {
         escrowId,
+        error: error instanceof Error ? error.message : String(error),
+      });
+      return null;
+    }
+  }
+
+  static async getEscrowByBookingOrderId(
+    bookingOrderId: string,
+    posterUid?: string,
+  ): Promise<any | null> {
+    try {
+      if (!this.baseURL || !this.serviceAuthToken) {
+        this.initialize();
+      }
+
+      const response = await axios.get(
+        `${this.baseURL}/api/v1/escrow/booking-order/${encodeURIComponent(bookingOrderId)}`,
+        {
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Service-Auth': this.serviceAuthToken,
+            'X-Service-Name': 'task-service',
+            ...(posterUid ? { 'X-User-Id': posterUid } : {}),
+          },
+          timeout: 10000,
+        },
+      );
+      return response.data.success ? response.data.escrow || null : null;
+    } catch (error) {
+      if (axios.isAxiosError(error) && error.response?.status === 404) {
+        return null;
+      }
+      logger.warn('Failed to get escrow by booking order ID', {
+        bookingOrderId,
         error: error instanceof Error ? error.message : String(error),
       });
       return null;
