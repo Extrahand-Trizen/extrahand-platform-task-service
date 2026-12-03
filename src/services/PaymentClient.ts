@@ -144,6 +144,7 @@ export class PaymentClient {
     idempotencyKey: string;
     posterUid: string;
     amount: number;
+    allowedTaskIds?: string[];
     taskAmount?: number;
     taskCategory?: string;
     taskTitle?: string;
@@ -300,6 +301,7 @@ export class PaymentClient {
     bookingOrderId: string;
     posterUid: string;
     amount: number;
+    allowedTaskIds?: string[];
     taskAmount?: number;
     taskCategory?: string;
     metadata?: Record<string, unknown>;
@@ -363,6 +365,7 @@ export class PaymentClient {
     posterUid: string;
     amount: number;
     razorpayPaymentId: string;
+    allowedTaskIds?: string[];
     expectedCustomerEmail?: string;
     expectedCustomerPhone?: string;
   }): Promise<{ success: boolean; payment?: any; error?: string }> {

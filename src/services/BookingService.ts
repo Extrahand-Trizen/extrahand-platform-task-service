@@ -3470,6 +3470,7 @@ export class BookingService {
         posterUid: order.customerUid,
         amount: Number(order.total),
         razorpayPaymentId: paymentReference,
+        allowedTaskIds: tasks.map((task) => String(task._id)),
         expectedCustomerEmail: profile.email ? String(profile.email) : undefined,
         expectedCustomerPhone: profile.phone ? String(profile.phone) : undefined,
       });
@@ -3484,6 +3485,7 @@ export class BookingService {
         bookingOrderId: order.orderId,
         posterUid: order.customerUid,
         amount: Number(order.total),
+        allowedTaskIds: tasks.map((task) => String(task._id)),
         taskAmount: Number(order.subtotal),
         taskCategory: String(tasks[0].category || ''),
         metadata: {
