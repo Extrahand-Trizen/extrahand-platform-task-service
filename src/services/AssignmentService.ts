@@ -1,3 +1,4 @@
+import { randomUUID } from 'crypto';
 import mongoose from 'mongoose';
 import Assignment from '../models/Assignment';
 import AssignmentLog from '../models/AssignmentLog';
@@ -16,6 +17,198 @@ import { fireDialogWhatsAppForUser } from '../clients/fireDialogWhatsAppForUser'
 import { ProfileUtils } from '../utils/ProfileUtils';
 import { taskerHasBlockingActiveTask } from '../utils/taskCommitment';
 import { isHourlyPartnerOfferTask } from '../utils/partnerOfferTasks';
+import {
+  buildQcOrderUnassignmentFields,
+  updateQcOrderIfUnchanged,
+  findQcOrderById,
+  normalizeQcOrderToTask,
+  isTerminalQcOrder,
+  isQcOrderPastPickupOrHandover,
+  isQcOrderAvailableForAssignment,
+  isQcOrderAvailableForReassignment,
+  qcFulfillmentStatusAfterPartnerAssignment,
+} from '../utils/qcOrderTaskAdapter';
+
+function validCoordinatePair(value: unknown): [number, number] | null {
+  if (!Array.isArray(value) || value.length !== 2) return null;
+  const [longitude, latitude] = value;
+  if (
+    typeof longitude !== 'number' ||
+    typeof latitude !== 'number' ||
+    !Number.isFinite(longitude) ||
+    !Number.isFinite(latitude) ||
+    longitude < -180 ||
+    longitude > 180 ||
+    latitude < -90 ||
+    latitude > 90
+  ) {
+    return null;
+  }
+  return [longitude, latitude];
+}
+
+type QcPartnerEligibility = {
+  eligible: boolean;
+  reasons: string[];
+  checks: Record<string, boolean | number | null>;
+};
+
+type QcPartnerIdentity = {
+  partnerUid: string;
+  partnerProfileId: string;
+};
+
+function evaluateQcPartnerProfileEligibility(
+  qcOrder: Record<string, any>,
+  partnerProfile: Record<string, any>,
+): QcPartnerEligibility {
+  const reasons: string[] = [];
+  const pp = partnerProfile.partnerProfile || {};
+  const roles: string[] = Array.isArray(partnerProfile.roles)
+    ? partnerProfile.roles
+    : [partnerProfile.role].filter(Boolean);
+  const normalizedRoles = roles.map((role) => String(role).toLowerCase());
+  const approved =
+    pp.status === 'approved' ||
+    normalizedRoles.some((role) => ['delivery', 'delivery_partner'].includes(role));
+  const deliveryRole = roles.some((role) =>
+    ['tasker', 'helper', 'partner', 'both', 'delivery', 'delivery_partner', 'courier', 'logistics']
+      .includes(String(role).toLowerCase())
+  );
+  if (!approved) reasons.push('Partner is not approved for delivery');
+  const deliveryCategory =
+    (Array.isArray(pp.categories) && pp.categories.some((category: unknown) =>
+      /delivery|quick_commerce|courier|logistic|moving|transport/i.test(String(category))
+    )) ||
+    (pp.skills &&
+      Object.keys(pp.skills).some((category) =>
+        /delivery|courier|logistic|moving|transport/i.test(category)
+      ));
+  if ((!deliveryRole && pp.status !== 'approved') || !deliveryCategory) {
+    reasons.push('Partner is missing Delivery & Logistics role/category');
+  }
+
+  if (pp.onLeave === true) reasons.push('Partner is on leave');
+
+  const qcActive =
+    partnerProfile.activeForQCommerce !== false &&
+    pp.activeForQCommerce !== false &&
+    (
+      partnerProfile.activeForQCommerce === true ||
+      pp.activeForQCommerce === true ||
+      pp.activeForQCommerceOrders === true
+    );
+  if (!qcActive) reasons.push('Quick Commerce toggle is OFF');
+
+  const partnerCoords = [
+    partnerProfile.location?.coordinates,
+    partnerProfile.currentLocation?.coordinates,
+    partnerProfile.liveLocation?.coordinates,
+    partnerProfile.homeLocation?.coordinates,
+  ]
+    .map(validCoordinatePair)
+    .find((coordinates): coordinates is [number, number] => coordinates !== null) || null;
+  const shopCoords = validCoordinatePair(qcOrder.shopCoordinates);
+
+  let distanceKm: number | null = null;
+  if (!partnerCoords) {
+    reasons.push('Partner GPS coordinates are missing or invalid');
+  }
+  if (!shopCoords) {
+    reasons.push('Shop coordinates are missing or invalid');
+  }
+  if (partnerCoords && shopCoords) {
+    const toRad = (value: number) => (value * Math.PI) / 180;
+    const [partnerLng, partnerLat] = partnerCoords;
+    const [shopLng, shopLat] = shopCoords;
+    const dLat = toRad(shopLat - partnerLat);
+    const dLng = toRad(shopLng - partnerLng);
+    const unboundedA =
+      Math.sin(dLat / 2) ** 2 +
+      Math.cos(toRad(partnerLat)) * Math.cos(toRad(shopLat)) *
+      Math.sin(dLng / 2) ** 2;
+    const a = Math.min(1, Math.max(0, unboundedA));
+    distanceKm = 6371 * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+    if (distanceKm > 3) {
+      reasons.push(`Partner is ${distanceKm.toFixed(1)} km from the shop; maximum radius is 3 km`);
+    }
+  }
+
+  return {
+    eligible: reasons.length === 0,
+    reasons,
+    checks: {
+      approved,
+      deliveryRole,
+      deliveryCategory,
+      onLeave: pp.onLeave === true,
+      qcActive,
+      locationAvailable: Boolean(partnerCoords),
+      shopLocationAvailable: Boolean(shopCoords),
+      distanceKm: distanceKm == null ? null : Number(distanceKm.toFixed(1)),
+      withinRadius: distanceKm == null ? null : distanceKm <= 3,
+      orderAssignable: true,
+    },
+  };
+}
+
+async function withQcPartnerAssignmentLock<T>(
+  partnerProfileId: mongoose.Types.ObjectId,
+  partnerUid: string,
+  operation: () => Promise<T>,
+): Promise<T> {
+  const profiles = mongoose.connection.collection('profiles');
+  const profile = await profiles.findOne(
+    { _id: partnerProfileId },
+    { projection: { uid: 1 } },
+  );
+  if (!profile || String(profile.uid || '').trim() !== partnerUid) {
+    throw new ForbiddenError('Partner profile ID and UID do not match');
+  }
+
+  const token = randomUUID();
+  const now = new Date();
+  const lockResult = await profiles.updateOne(
+    {
+      _id: partnerProfileId,
+      uid: partnerUid,
+      $or: [
+        { qcDirectAssignmentLockUntil: { $exists: false } },
+        { qcDirectAssignmentLockUntil: { $lte: now } },
+      ],
+    },
+    {
+      $set: {
+        qcDirectAssignmentLockToken: token,
+        qcDirectAssignmentLockUntil: new Date(now.getTime() + 120_000),
+      },
+    },
+  );
+  if (lockResult.matchedCount !== 1) {
+    throw new ConflictError('Partner assignment is already in progress; retry shortly');
+  }
+
+  try {
+    return await operation();
+  } finally {
+    try {
+      const releaseResult = await profiles.updateOne(
+        { _id: partnerProfileId, qcDirectAssignmentLockToken: token },
+        { $unset: { qcDirectAssignmentLockToken: '', qcDirectAssignmentLockUntil: '' } },
+      );
+      if (releaseResult.matchedCount !== 1) {
+        logger.warn('Quick Commerce partner assignment lock expired before release', {
+          partnerProfileId: String(partnerProfileId),
+        });
+      }
+    } catch (error) {
+      logger.error('Failed to release Quick Commerce partner assignment lock', {
+        partnerProfileId: String(partnerProfileId),
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+  }
+}
 
 /**
  * Resolve the helper's display name (request body first, then profile lookup)
@@ -352,6 +545,207 @@ async function upsertAcceptedApplication(params: {
 }
 
 export class AssignmentService {
+  static async getQcOrderForAdmin(orderId: string) {
+    const qcOrder = await findQcOrderById(String(orderId || '').trim());
+    if (!qcOrder) throw new NotFoundError('Quick Commerce order not found');
+    return qcOrder;
+  }
+
+  static async getQcPartnerEligibility(params: {
+    orderId: string;
+    partnerUid: string;
+    partnerProfileId: string;
+    allowAssignedOrder?: boolean;
+  }) {
+    const [result] = await this.getQcPartnerEligibilityBatch({
+      orderId: params.orderId,
+      partners: [{
+        partnerUid: params.partnerUid,
+        partnerProfileId: params.partnerProfileId,
+      }],
+      allowAssignedOrder: params.allowAssignedOrder,
+    });
+    return {
+      eligible: result.eligible,
+      reasons: result.reasons,
+      checks: result.checks,
+    };
+  }
+
+  static async getQcPartnerEligibilityBatch(params: {
+    orderId: string;
+    partners: QcPartnerIdentity[];
+    allowAssignedOrder?: boolean;
+  }): Promise<Array<QcPartnerIdentity & QcPartnerEligibility>> {
+    if (params.partners.length > 100) {
+      throw new BadRequestError('A maximum of 100 partners can be checked at once');
+    }
+    const startedAt = Date.now();
+    const orderId = String(params.orderId || '').trim();
+
+    const partners = params.partners.map((partner) => ({
+      partnerUid: String(partner.partnerUid || '').trim(),
+      partnerProfileId: String(partner.partnerProfileId || '').trim(),
+    }));
+    const validPartners = partners
+      .filter((partner) =>
+        partner.partnerUid &&
+        mongoose.Types.ObjectId.isValid(partner.partnerProfileId)
+      );
+    if (validPartners.length === 0) {
+      return partners.map((partner) => ({
+        ...partner,
+        eligible: false,
+        reasons: ['Partner identity is incomplete'],
+        checks: {},
+      }));
+    }
+
+    const qcOrder = await findQcOrderById(orderId);
+    if (!qcOrder) {
+      return partners.map((partner) => ({
+        ...partner,
+        eligible: false,
+        reasons: mongoose.Types.ObjectId.isValid(partner.partnerProfileId) && partner.partnerUid
+          ? ['Quick Commerce order not found']
+          : ['Partner identity is incomplete'],
+        checks: {},
+      }));
+    }
+
+    const availableForAssignment = isQcOrderAvailableForAssignment(qcOrder);
+    const availableForReassignment =
+      params.allowAssignedOrder === true && isQcOrderAvailableForReassignment(qcOrder);
+    if (!availableForAssignment && !availableForReassignment) {
+      return partners.map((partner) => ({
+        ...partner,
+        eligible: false,
+        reasons: mongoose.Types.ObjectId.isValid(partner.partnerProfileId) && partner.partnerUid
+          ? ['This Quick Commerce order is not currently available in the Partner App']
+          : ['Partner identity is incomplete'],
+        checks: { orderAssignable: false },
+      }));
+    }
+
+    const profileIds = Array.from(new Set(
+      validPartners.map((partner) => partner.partnerProfileId),
+    )).map((id) => new mongoose.Types.ObjectId(id));
+    const partnerProfiles = await mongoose.connection
+      .collection('profiles')
+      .find({ _id: { $in: profileIds } })
+      .project({
+        uid: 1,
+        roles: 1,
+        role: 1,
+        activeForQCommerce: 1,
+        'partnerProfile.status': 1,
+        'partnerProfile.categories': 1,
+        'partnerProfile.skills': 1,
+        'partnerProfile.onLeave': 1,
+        'partnerProfile.activeForQCommerce': 1,
+        'partnerProfile.activeForQCommerceOrders': 1,
+        'location.coordinates': 1,
+        'currentLocation.coordinates': 1,
+        'liveLocation.coordinates': 1,
+        'homeLocation.coordinates': 1,
+      })
+      .toArray();
+    const profilesById = new Map(
+      partnerProfiles.map((profile: any) => [String(profile._id), profile]),
+    );
+
+    const results = partners.map((partner) => {
+      const base = { ...partner };
+      if (!partner.partnerUid || !mongoose.Types.ObjectId.isValid(partner.partnerProfileId)) {
+        return {
+          ...base,
+          eligible: false,
+          reasons: ['Partner identity is incomplete'],
+          checks: {},
+        };
+      }
+
+      const partnerProfile = profilesById.get(partner.partnerProfileId);
+      if (!partnerProfile) {
+        return {
+          ...base,
+          eligible: false,
+          reasons: ['Partner profile not found'],
+          checks: { profileFound: false },
+        };
+      }
+      if (String(partnerProfile.uid || '').trim() !== partner.partnerUid) {
+        return {
+          ...base,
+          eligible: false,
+          reasons: ['Partner profile ID and UID do not match'],
+          checks: { profileFound: true, identityMatches: false },
+        };
+      }
+
+      return {
+        ...base,
+        ...evaluateQcPartnerProfileEligibility(qcOrder, partnerProfile as Record<string, any>),
+      };
+    });
+    logger.info('Quick Commerce partner eligibility batch checked', {
+      orderId,
+      partnerCount: partners.length,
+      profileCount: partnerProfiles.length,
+      durationMs: Date.now() - startedAt,
+    });
+    return results;
+  }
+
+  static async unassignQcPartner(params: {
+    orderId: string;
+    reason: string;
+    unassignedByUid: string;
+  }) {
+    const qcOrder = await findQcOrderById(params.orderId);
+    if (!qcOrder) throw new NotFoundError('Quick Commerce order not found');
+
+    if (isTerminalQcOrder(qcOrder)) {
+      throw new ConflictError('This Quick Commerce order can no longer be unassigned');
+    }
+    if (isQcOrderPastPickupOrHandover(qcOrder)) {
+      throw new ConflictError(
+        'This Quick Commerce order has already been picked up; it cannot be returned to offers',
+      );
+    }
+
+    const reason = String(params.reason || '').trim() || 'Unassigned by admin';
+    const updateFields = buildQcOrderUnassignmentFields(
+      qcOrder,
+      reason,
+      new Date(),
+      params.unassignedByUid,
+    );
+    const updatedOrder = await updateQcOrderIfUnchanged(qcOrder, updateFields);
+    if (!updatedOrder) {
+      throw new ConflictError('Quick Commerce order changed before it could be unassigned');
+    }
+
+    const normalized = normalizeQcOrderToTask(updatedOrder);
+    try {
+      emitTaskStatusChanged(String(qcOrder._id), normalized);
+    } catch (error) {
+      logger.warn('Failed to emit Quick Commerce unassignment event', {
+        orderId: String(qcOrder._id),
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+
+    logger.info('Quick Commerce partner unassigned by admin', {
+      orderId: String(qcOrder._id),
+      previousPartnerUid: String(qcOrder.partnerUid || qcOrder.assigneeUid || ''),
+      unassignedByUid: params.unassignedByUid,
+      reason,
+    });
+
+    return { order: normalized, task: normalized };
+  }
+
   static async acceptOpenTask(params: {
     taskId: string;
     helperUid: string;
@@ -1059,17 +1453,255 @@ export class AssignmentService {
    * "my-leads" screen. Does NOT create a TaskApplication, so it will NOT
    * appear in the helper/tasker home screen.
    */
+  static async reassignQcPartnerDirect(params: {
+    taskId: string;
+    partnerUid: string;
+    partnerProfileId: string;
+    partnerName?: string;
+    partnerPhone?: string;
+    assignedByUid: string;
+  }) {
+    return AssignmentService.assignPartnerDirect({
+      ...params,
+      allowReassignment: true,
+      forceQcOrder: true,
+    });
+  }
+
+  static async assignQcPartnerDirect(params: {
+    taskId: string;
+    partnerUid: string;
+    partnerProfileId: string;
+    partnerName?: string;
+    partnerPhone?: string;
+    assignedByUid: string;
+  }) {
+    return AssignmentService.assignPartnerDirect({
+      ...params,
+      forceQcOrder: true,
+    });
+  }
+
   static async assignPartnerDirect(params: {
     taskId: string;
     partnerUid: string;
     partnerProfileId: string;
     partnerName?: string;
+    partnerPhone?: string;
     assignedByUid: string;
+    allowReassignment?: boolean;
+    forceQcOrder?: boolean;
   }) {
-    const { taskId, partnerUid, partnerProfileId, partnerName, assignedByUid } = params;
+    const {
+      taskId,
+      partnerUid,
+      partnerProfileId,
+      partnerName,
+      partnerPhone,
+      assignedByUid,
+      allowReassignment = false,
+      forceQcOrder = false,
+    } = params;
 
-    const task = await Task.findById(taskId);
-    if (!task) throw new NotFoundError('Task not found');
+    const task = allowReassignment || forceQcOrder ? null : await Task.findById(taskId);
+    if (!task) {
+      const qcOrder = await findQcOrderById(taskId);
+      if (!qcOrder) throw new NotFoundError('Task or Quick Commerce order not found');
+
+      if (isTerminalQcOrder(qcOrder)) {
+        throw new ConflictError('This Quick Commerce order can no longer be assigned');
+      }
+      if (!mongoose.Types.ObjectId.isValid(partnerProfileId) || !partnerUid) {
+        throw new BadRequestError('Partner identity is required');
+      }
+      const hasCurrentAssignment = [
+        qcOrder.partnerId,
+        qcOrder.assigneeId,
+        qcOrder.partnerUid,
+        qcOrder.assigneeUid,
+        qcOrder.assignedTo?.userId,
+        qcOrder.assignedTo?.profileId,
+      ].some((value) => value !== null && value !== undefined && String(value).trim() !== '');
+      if (allowReassignment && !hasCurrentAssignment) {
+        throw new ConflictError(
+          'This Quick Commerce order is no longer assigned; refresh and assign it normally',
+        );
+      }
+
+      const partnerProfileObjId = new mongoose.Types.ObjectId(partnerProfileId);
+      if (allowReassignment) {
+        const currentUid =
+          qcOrder.partnerUid || qcOrder.assigneeUid || qcOrder.assignedTo?.userId;
+        const currentProfileId =
+          qcOrder.partnerId || qcOrder.assigneeId || qcOrder.assignedTo?.profileId;
+        if (
+          String(currentUid || '') === partnerUid &&
+          String(currentProfileId || '') === String(partnerProfileObjId)
+        ) {
+          throw new ConflictError('This partner is already assigned to the Quick Commerce order');
+        }
+      }
+
+      const partnerSnapshot = await resolveAssignedHelperSnapshot({
+        helperName: partnerName,
+        helperProfileId: partnerProfileObjId,
+        helperUid: partnerUid,
+      });
+      const resolvedPartnerName =
+        partnerSnapshot.name || String(partnerName || 'Delivery Partner').trim();
+      const now = new Date();
+
+      const previousAttempts = Array.isArray(qcOrder.assignmentAttempts)
+        ? qcOrder.assignmentAttempts.map((attempt: any) => ({ ...attempt }))
+        : [];
+      if (hasCurrentAssignment) {
+        const previousName =
+          qcOrder.assignedHelperName ||
+          qcOrder.assignedToName ||
+          qcOrder.assigneeName ||
+          qcOrder.assignedTo?.name;
+        const previousUid =
+          qcOrder.partnerUid ||
+          qcOrder.assigneeUid ||
+          qcOrder.assignedTo?.userId;
+        const previousProfileId =
+          qcOrder.partnerId ||
+          qcOrder.assigneeId ||
+          qcOrder.assignedTo?.profileId;
+        if (
+          previousUid !== partnerUid ||
+          String(previousProfileId || '') !== String(partnerProfileObjId)
+        ) {
+          let previousAttemptIndex = -1;
+          for (let i = previousAttempts.length - 1; i >= 0; i -= 1) {
+            const attempt = previousAttempts[i];
+            const isActive = attempt.status === 'assigned' || attempt.status === 'accepted';
+            const matchesPreviousPartner =
+              (!previousUid && !previousProfileId) ||
+              (previousUid && String(attempt.partnerUid || '') === String(previousUid)) ||
+              (previousProfileId &&
+                String(attempt.partnerId || '') === String(previousProfileId));
+            if (isActive && matchesPreviousPartner) {
+              previousAttemptIndex = i;
+              break;
+            }
+          }
+          if (previousAttemptIndex >= 0) {
+            previousAttempts[previousAttemptIndex] = {
+              ...previousAttempts[previousAttemptIndex],
+              status: 'unassigned',
+              cancelledAt: now,
+              cancellationReason: 'Reassigned to another partner by admin',
+            };
+          } else {
+            previousAttempts.push({
+              attempt: previousAttempts.length + 1,
+              partnerId: previousProfileId || null,
+              partnerUid: previousUid || null,
+              partnerName: previousName || null,
+              partnerPhone: qcOrder.partnerPhone || qcOrder.assignedTo?.phone || null,
+              assignedAt: qcOrder.assignedAt || qcOrder.assignedTo?.assignedAt || now,
+              status: 'unassigned',
+              cancelledAt: now,
+              cancellationReason: 'Reassigned to another partner by admin',
+            });
+          }
+        }
+      }
+
+      previousAttempts.push({
+        attempt: previousAttempts.length + 1,
+        partnerId: partnerProfileObjId,
+        partnerUid,
+        partnerName: resolvedPartnerName,
+        partnerPhone: partnerPhone || null,
+        assignedAt: now,
+        status: 'assigned',
+      });
+
+      const updateFields: Record<string, any> = {
+        partnerId: partnerProfileObjId,
+        partnerUid,
+        partnerName: resolvedPartnerName,
+        assigneeId: partnerProfileObjId,
+        assigneeUid: partnerUid,
+        assigneeName: resolvedPartnerName,
+        assignedHelperName: resolvedPartnerName,
+        assignedToName: resolvedPartnerName,
+        assignedTo: {
+          userId: partnerUid,
+          profileId: String(partnerProfileObjId),
+          name: resolvedPartnerName,
+          phone: partnerPhone,
+          role: 'partner',
+          assignedAt: now,
+        },
+        assignedAt: now,
+        partnerAcceptedAt: null,
+        assignmentStatus: 'assigned',
+        assignmentAttempts: previousAttempts,
+        confirmed: false,
+        confirmedAt: null,
+        confirmed_at: null,
+        status: 'assigned',
+        fulfillmentStatus: qcFulfillmentStatusAfterPartnerAssignment(qcOrder),
+        updatedAt: now,
+      };
+
+      const updatedOrder = await withQcPartnerAssignmentLock(
+        partnerProfileObjId,
+        partnerUid,
+        async () => {
+          const eligibility = await AssignmentService.getQcPartnerEligibility({
+            orderId: String(qcOrder._id),
+            partnerUid,
+            partnerProfileId,
+            allowAssignedOrder: allowReassignment,
+          });
+          if (!eligibility.eligible) {
+            throw new ForbiddenError(
+              `Partner is not eligible: ${eligibility.reasons.join('; ')}`,
+            );
+          }
+
+          const updated = await updateQcOrderIfUnchanged(qcOrder, updateFields);
+          if (!updated) {
+            throw new ConflictError('Quick Commerce order assignment could not be persisted');
+          }
+          return updated;
+        },
+      );
+
+      const normalized = normalizeQcOrderToTask(updatedOrder);
+      try {
+        emitTaskStatusChanged(String(qcOrder._id), normalized);
+      } catch (error) {
+        logger.warn('Failed to emit Quick Commerce assignment event', {
+          orderId: String(qcOrder._id),
+          error: error instanceof Error ? error.message : String(error),
+        });
+      }
+
+      await notifyBookNowAssignment({
+        actorUid: assignedByUid,
+        taskId: String(qcOrder._id),
+        taskTitle: String(updatedOrder.title || `Quick Commerce order ${updatedOrder.orderNumber || ''}`),
+        customerUid: updatedOrder.requesterUid || updatedOrder.userId,
+        customerProfileId: updatedOrder.requesterId,
+        helperUid: partnerUid,
+        helperName: resolvedPartnerName,
+        helperRating: partnerSnapshot.rating,
+        recipientRole: 'partner',
+      });
+
+      logger.info('Direct partner assigned (Quick Commerce)', {
+        orderId: String(qcOrder._id),
+        partnerUid,
+        assignedByUid,
+      });
+
+      return { order: normalized, task: normalized, partnerUid };
+    }
 
     // Cancel existing active assignments
     await Assignment.updateMany(

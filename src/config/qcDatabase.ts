@@ -24,10 +24,10 @@ export class QcDatabase {
       return connectPromise;
     }
 
-    const uri =
-      process.env.QC_MONGODB_URI ||
-      config.QC_MONGODB_URI ||
-      'mongodb+srv://user:user@cluster0.tfvlujk.mongodb.net/?retryWrites=true&w=majority&appName=Cluster0';
+    const uri = (process.env.QC_MONGODB_URI || config.QC_MONGODB_URI).trim();
+    if (!uri) {
+      throw new Error('QC_MONGODB_URI is required for Quick Commerce database access');
+    }
 
     const dbName = process.env.QC_MONGODB_DB || config.QC_MONGODB_DB || 'extrahand';
 

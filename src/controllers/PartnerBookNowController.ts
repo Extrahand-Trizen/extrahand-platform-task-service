@@ -2,7 +2,7 @@ import { Response } from 'express';
 import mongoose from 'mongoose';
 import Task, { ITask } from '../models/Task';
 import { AuthenticatedRequest } from '../types';
-import { BadRequestError, NotFoundError, ForbiddenError } from '../errors/AppError';
+import { BadRequestError, ConflictError, NotFoundError, ForbiddenError } from '../errors/AppError';
 import { ApiResponse } from '../utils/ApiResponse';
 import logger from '../config/logger';
 import { CatalogService } from '../services/CatalogService';
@@ -12,7 +12,8 @@ import { serializeBookNowLeadExecutionFields } from '../utils/bookNowLeadSeriali
 import {
   normalizeQcOrderToTask,
   findQcOrdersForPartner,
-  unassignedQcOrderFilter,
+  availableQcOrderFilter,
+  qcFulfillmentStatusAfterPartnerAcceptance,
 } from '../utils/qcOrderTaskAdapter';
 import { QcDatabase } from '../config/qcDatabase';
 import {
@@ -397,10 +398,7 @@ export class PartnerBookNowController {
     const SellerOnboardings = qcConnection.collection('selleronboardings');
 
     // Query unassigned orders that are paid/placed/ready for delivery
-    const unassignedOrders = await CustomerOrders.find({
-      ...unassignedQcOrderFilter(),
-      status: { $in: ['PAID', 'PLACED', 'CONFIRMED', 'PENDING_ACCEPT', 'ACCEPTED', 'open'] },
-    })
+    const unassignedOrders = await CustomerOrders.find(availableQcOrderFilter())
       .sort({ createdAt: -1 })
       .limit(100)
       .toArray();
@@ -686,21 +684,7 @@ export class PartnerBookNowController {
     const updateResult = await CustomerOrders.updateOne(
       {
         _id: orderOid,
-        $and: [
-          {
-            $or: [
-              { partnerId: null },
-              { partnerId: { $exists: false } },
-              { assigneeId: null },
-              { assigneeId: { $exists: false } },
-              { assignmentStatus: 'pending' },
-              { assignmentStatus: { $exists: false } },
-            ],
-          },
-          {
-            status: { $in: ['PAID', 'PLACED', 'CONFIRMED', 'PENDING_ACCEPT', 'ACCEPTED', 'open'] },
-          },
-        ],
+        ...availableQcOrderFilter(),
       },
       {
         $set: {
@@ -1251,17 +1235,18 @@ export class PartnerBookNowController {
 
       if (!task) {
         // Fallback: check quick commerce customerorders collection
-        const CustomerOrders = mongoose.connection.collection('customerorders');
+        const qcConnection = await QcDatabase.getQcConnection();
+        const CustomerOrders = qcConnection.collection('customerorders');
+        const assignedToPartner = {
+          $or: [
+            { partnerId: partnerOid, partnerUid: uid },
+            { assigneeId: partnerOid, assigneeUid: uid },
+            { 'assignedTo.profileId': String(partnerOid), 'assignedTo.userId': uid },
+          ],
+        };
         const qcOrder = await CustomerOrders.findOne({
           _id: new mongoose.Types.ObjectId(String(id)),
-          $or: [
-            { partnerId: partnerOid },
-            { partnerUid: uid },
-            { assigneeId: partnerOid },
-            { assigneeUid: uid },
-            { 'assignedTo.userId': uid },
-            { 'assignedTo.profileId': String(partnerOid) },
-          ],
+          ...assignedToPartner,
           status: { $in: ['assigned', 'open', 'PAID'] },
         });
 
@@ -1284,7 +1269,7 @@ export class PartnerBookNowController {
         }
 
         await CustomerOrders.updateOne(
-          { _id: qcOrder._id },
+          { _id: qcOrder._id, ...assignedToPartner },
           {
             $set: {
               status: 'open',
@@ -1708,32 +1693,44 @@ export class PartnerBookNowController {
 
     if (!task) {
       // Fallback: check quick commerce customerorders collection
-      const CustomerOrders = mongoose.connection.collection('customerorders');
-      const order = await CustomerOrders.findOne({
-        _id: new mongoose.Types.ObjectId(id),
+      const qcConnection = await QcDatabase.getQcConnection();
+      const CustomerOrders = qcConnection.collection('customerorders');
+      const assignedToPartner = {
         $or: [
-          { partnerId: partnerOid },
-          { partnerUid: uid },
-          { assigneeId: partnerOid },
-          { assigneeUid: uid },
-          { 'assignedTo.userId': uid },
-          { 'assignedTo.profileId': String(partnerOid) },
+          { partnerId: partnerOid, partnerUid: uid },
+          { assigneeId: partnerOid, assigneeUid: uid },
+          { 'assignedTo.profileId': String(partnerOid), 'assignedTo.userId': uid },
         ],
-      });
+      };
+      const orderFilter = {
+        _id: new mongoose.Types.ObjectId(id),
+        ...assignedToPartner,
+        status: { $in: ['assigned', 'started', 'in_progress'] },
+      };
+      const order = await CustomerOrders.findOne(orderFilter);
 
       if (order) {
         const now = new Date();
-        await CustomerOrders.updateOne(
-          { _id: order._id },
-          {
-            $set: {
-              confirmed: true,
-              confirmedAt: now,
-              confirmed_at: now,
-              updatedAt: now,
+        if (!order.confirmed) {
+          const result = await CustomerOrders.updateOne(
+            { ...orderFilter, confirmed: { $ne: true } },
+            {
+              $set: {
+                confirmed: true,
+                confirmedAt: now,
+                confirmed_at: now,
+                partnerAcceptedAt: now,
+                fulfillmentStatus: qcFulfillmentStatusAfterPartnerAcceptance(
+                  order.fulfillmentStatus,
+                ),
+                updatedAt: now,
+              },
             },
-          },
-        );
+          );
+          if (result.matchedCount !== 1) {
+            throw new ConflictError('Assignment changed before partner confirmation');
+          }
+        }
 
         logger.info(
           `[PartnerBookNow] QC Order ${id} assignment confirmed by partner ${uid} at ${now.toISOString()}`,
