@@ -131,6 +131,20 @@ BookingItemSchema.index(
   { scheduledDate: 1, status: 1, orderId: 1 },
   { name: 'booking_item_schedule_status_order' },
 );
+BookingItemSchema.index(
+  { refundFollowUpStatus: 1, orderId: 1, _id: 1 },
+  {
+    name: 'booking_item_refund_status_order',
+    partialFilterExpression: { refundFollowUpStatus: 'pending_admin' },
+  },
+);
+BookingItemSchema.index(
+  { refundFollowUpStatus: 1, updatedAt: -1, _id: -1 },
+  {
+    name: 'booking_item_refund_status_updated',
+    partialFilterExpression: { refundFollowUpStatus: 'pending_admin' },
+  },
+);
 
 const BookingItem: Model<IBookingItem> =
   mongoose.models.BookingItem || mongoose.model<IBookingItem>('BookingItem', BookingItemSchema);

@@ -139,9 +139,14 @@ export class BookingController {
       }
       postedBy = rawPostedBy;
     }
+    const excludedCustomerIds =
+      typeof req.query.excludedCustomerIds === 'string'
+        ? req.query.excludedCustomerIds.split(',').map((id) => id.trim()).filter(Boolean)
+        : [];
     const result = await BookingService.listPendingRefundFollowUps({
       search,
       postedBy,
+      excludedCustomerIds,
       limit,
       offset,
     });

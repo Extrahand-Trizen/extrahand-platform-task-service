@@ -720,65 +720,126 @@ export class BookingService {
   static async listPendingRefundFollowUps(params: {
     search?: string;
     postedBy?: 'customer' | 'team_member';
+    excludedCustomerIds?: string[];
     limit: number;
     offset: number;
   }): Promise<{ rows: Array<Record<string, unknown>>; total: number }> {
+    const excludedProfileIds = new Set(params.excludedCustomerIds ?? []);
+    const excludedProfileIdentifiers = [...excludedProfileIds];
     const search = params.search?.trim();
     const searchRegex = search
       ? new RegExp(search.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i')
       : undefined;
     const phoneSearch =
       Boolean(search && /^[+()\d\s-]+$/.test(search) && search.replace(/\D/g, '').length >= 7);
-    const phoneMatchCustomerIds = search
-      ? await ProfileUtils.getProfileIdentifiersByPhoneSearch(search)
-      : [];
+    const [phoneMatchCustomerIds, pendingItems] = await Promise.all([
+      search
+        ? ProfileUtils.getProfileIdentifiersByPhoneSearch(search)
+        : Promise.resolve([]),
+      BookingItem.find({ refundFollowUpStatus: 'pending_admin' })
+        .select('_id orderId')
+        .lean(),
+    ]);
+    const pendingItemOrderIds = [
+      ...new Set(pendingItems.map((item) => item.orderId)),
+    ];
+    const pendingBookingItemIdStrings = pendingItems.map((item) => String(item._id));
     const phoneMatchProfileObjectIds = phoneMatchCustomerIds.filter((id) =>
       mongoose.isValidObjectId(id),
     );
     const itemFilter: Record<string, unknown> = {
       refundFollowUpStatus: 'pending_admin',
     };
-    const pendingItemOrderIds = await BookingItem.distinct('orderId', {
-      refundFollowUpStatus: 'pending_admin',
-    });
-    const pendingBookingItemIds = (
-      await BookingItem.distinct('_id', { refundFollowUpStatus: 'pending_admin' })
-    ).map((id) => String(id));
-    const [teamPostedItemIds, customerPostedItemIds, itemsWithUnspecifiedPoster] = params.postedBy
+    const [
+      tasksWithPendingItems,
+      genericFallbackProfileIds,
+    ] = params.postedBy
       ? await Promise.all([
-          Task.distinct('bookingItemId', {
-            bookingItemId: { $in: pendingBookingItemIds },
-            isTeamPosted: true,
-          }),
-          Task.distinct('bookingItemId', {
-            bookingItemId: { $in: pendingBookingItemIds },
-            isTeamPosted: false,
-          }),
           Task.find({
-            bookingItemId: { $in: pendingBookingItemIds },
-            isTeamPosted: { $exists: false },
+            bookingItemId: { $in: pendingBookingItemIdStrings },
           })
-            .select('bookingItemId requesterId')
+            .select('bookingItemId isTeamPosted requesterId')
             .lean(),
+          Task.distinct('requesterId', {
+            status: 'cancelled',
+            cancellationRefundStatus: 'pending_admin',
+            $or: [
+              { bookingOrderId: { $exists: false } },
+              { bookingOrderId: null },
+              { bookingOrderId: '' },
+            ],
+            isTeamPosted: { $exists: false },
+          }),
         ])
-      : [[], [], []];
-    const teamPostedItemIdSet = new Set(teamPostedItemIds.map(String));
-    const customerPostedItemIdSet = new Set(customerPostedItemIds.map(String));
+      : [[], []];
+    const teamPostedItemIdSet = new Set(
+      tasksWithPendingItems
+        .filter((task) => task.isTeamPosted === true)
+        .map((task) => String(task.bookingItemId)),
+    );
+    const customerPostedItemIdSet = new Set(
+      tasksWithPendingItems
+        .filter((task) => task.isTeamPosted === false)
+        .map((task) => String(task.bookingItemId)),
+    );
+    const itemsWithUnspecifiedPoster = tasksWithPendingItems.filter(
+      (task) => typeof task.isTeamPosted !== 'boolean',
+    );
     const fallbackProfileIds = itemsWithUnspecifiedPoster
       .map((task) => String(task.requesterId || '').trim())
       .filter(Boolean);
-    const existingFallbackProfileIds = params.postedBy
-      ? await ProfileUtils.getExistingProfileIds(fallbackProfileIds)
-      : new Set<string>();
+    const genericFallbackProfileIdStrings = genericFallbackProfileIds
+      .map((id) => String(id || '').trim())
+      .filter(Boolean);
+    const combinedFallbackProfileIds = Array.from(
+      new Set([...fallbackProfileIds, ...genericFallbackProfileIdStrings]),
+    );
+    const creatorFilter =
+      params.postedBy === 'team_member'
+        ? {
+            $or: [
+              { operationsCreated: true },
+              { operationsCreatedBy: { $exists: true, $nin: ['', null] } },
+              ...(excludedProfileIdentifiers.length > 0
+                ? [{ customerUid: { $in: excludedProfileIdentifiers } }]
+                : []),
+            ],
+          }
+        : params.postedBy === 'customer'
+          ? {
+              operationsCreated: { $ne: true },
+              operationsCreatedBy: { $in: [null, ''] },
+              ...(excludedProfileIdentifiers.length > 0
+                ? { customerUid: { $nin: excludedProfileIdentifiers } }
+                : {}),
+            }
+          : {};
+    const [existingProfileIds, matchingItemOrderIds] = await Promise.all([
+      params.postedBy
+        ? ProfileUtils.getExistingProfileIds(combinedFallbackProfileIds)
+        : Promise.resolve(new Set<string>()),
+      params.postedBy
+        ? BookingOrder.distinct('orderId', {
+            orderId: { $in: pendingItemOrderIds },
+            ...creatorFilter,
+          })
+        : Promise.resolve(pendingItemOrderIds),
+    ]);
+    const existingFallbackProfileIds = new Set(
+      fallbackProfileIds.filter((id) => existingProfileIds.has(id)),
+    );
+    const customerFallbackProfileIds = new Set(
+      [...existingFallbackProfileIds].filter((id) => !excludedProfileIds.has(id)),
+    );
     const fallbackTeamPostedItemIdSet = new Set<string>();
     const fallbackCustomerPostedItemIdSet = new Set<string>();
     for (const task of itemsWithUnspecifiedPoster) {
       const itemId = String(task.bookingItemId || '').trim();
       if (!itemId) continue;
-      if (existingFallbackProfileIds.has(String(task.requesterId || ''))) {
-        fallbackCustomerPostedItemIdSet.add(itemId);
-      } else {
+      if (!customerFallbackProfileIds.has(String(task.requesterId || ''))) {
         fallbackTeamPostedItemIdSet.add(itemId);
+      } else {
+        fallbackCustomerPostedItemIdSet.add(itemId);
       }
     }
     for (const itemId of fallbackTeamPostedItemIdSet) {
@@ -787,43 +848,12 @@ export class BookingService {
     for (const itemId of fallbackCustomerPostedItemIdSet) {
       customerPostedItemIdSet.add(itemId);
     }
-    const genericFallbackProfileIds = params.postedBy
-      ? await Task.distinct('requesterId', {
-          status: 'cancelled',
-          cancellationRefundStatus: 'pending_admin',
-          $or: [
-            { bookingOrderId: { $exists: false } },
-            { bookingOrderId: null },
-            { bookingOrderId: '' },
-          ],
-          isTeamPosted: { $exists: false },
-        })
-      : [];
-    const existingGenericFallbackProfileIds = params.postedBy
-      ? await ProfileUtils.getExistingProfileIds(
-          genericFallbackProfileIds.map((id) => String(id || '').trim()),
-        )
-      : new Set<string>();
-    const creatorFilter =
-      params.postedBy === 'team_member'
-        ? {
-            $or: [
-              { operationsCreated: true },
-              { operationsCreatedBy: { $exists: true, $nin: ['', null] } },
-            ],
-          }
-        : params.postedBy === 'customer'
-          ? {
-              operationsCreated: { $ne: true },
-              operationsCreatedBy: { $in: [null, ''] },
-            }
-          : {};
-    const matchingItemOrderIds = params.postedBy
-      ? await BookingOrder.distinct('orderId', {
-          orderId: { $in: pendingItemOrderIds },
-          ...creatorFilter,
-        })
-      : pendingItemOrderIds;
+    const existingGenericFallbackProfileIds = new Set(
+      genericFallbackProfileIdStrings.filter((id) => existingProfileIds.has(id)),
+    );
+    const genericCustomerFallbackProfileIds = new Set(
+      [...existingGenericFallbackProfileIds].filter((id) => !excludedProfileIds.has(id)),
+    );
     if (params.postedBy) {
       itemFilter.$or =
         params.postedBy === 'team_member'
@@ -911,7 +941,7 @@ export class BookingService {
                   { isTeamPosted: true },
                   {
                     isTeamPosted: { $exists: false },
-                    requesterId: { $nin: [...existingGenericFallbackProfileIds] },
+                    requesterId: { $nin: [...genericCustomerFallbackProfileIds] },
                   },
                 ],
               },
@@ -925,7 +955,7 @@ export class BookingService {
                     { isTeamPosted: false },
                     {
                       isTeamPosted: { $exists: false },
-                      requesterId: { $in: [...existingGenericFallbackProfileIds] },
+                      requesterId: { $in: [...genericCustomerFallbackProfileIds] },
                     },
                   ],
                 },
@@ -996,7 +1026,7 @@ export class BookingService {
         )
         .lean(),
       Task.find({ _id: { $in: taskIds } })
-        .select('_id title isTeamPosted')
+        .select('_id title isTeamPosted requesterId requesterUid')
         .lean(),
     ]);
     const orderById = new Map(relatedOrders.map((order) => [order.orderId, order]));
@@ -1008,6 +1038,16 @@ export class BookingService {
         const taskId = item.taskId ? String(item.taskId) : undefined;
         const task = taskId ? taskById.get(taskId) : undefined;
         const occurredAt = item.cancelledAt || item.updatedAt || item.createdAt;
+        const customerProfileId =
+          task?.requesterUid || task?.requesterId || order?.customerUid;
+        const isTeamPosted =
+          typeof task?.isTeamPosted === 'boolean'
+            ? task.isTeamPosted
+            : Boolean(
+                order?.operationsCreated ||
+                  order?.operationsCreatedBy ||
+                  excludedProfileIds.has(String(customerProfileId || '').trim()),
+              );
         return {
           id: String(item._id),
           bookingOrderId: item.orderId,
@@ -1015,14 +1055,7 @@ export class BookingService {
           taskId,
           taskTitle: task?.title,
           customerUid: order?.customerUid,
-          postedBy:
-            typeof task?.isTeamPosted === 'boolean'
-              ? task.isTeamPosted
-                ? 'team_member'
-                : 'customer'
-              : order?.operationsCreated || order?.operationsCreatedBy
-                ? 'team_member'
-                : 'customer',
+          postedBy: isTeamPosted ? 'team_member' : 'customer',
           teamMemberId: order?.operationsCreatedBy,
           serviceName: item.skuSnapshot?.name || item.skuSnapshot?.slug || 'Book Now service',
           serviceAmount: item.lineTotal,
@@ -1035,7 +1068,12 @@ export class BookingService {
         id: `order:${order.orderId}`,
         bookingOrderId: order.orderId,
         customerUid: order.customerUid,
-        postedBy: order.operationsCreated || order.operationsCreatedBy ? 'team_member' : 'customer',
+        postedBy:
+          order.operationsCreated ||
+          order.operationsCreatedBy ||
+          excludedProfileIds.has(String(order.customerUid || '').trim())
+            ? 'team_member'
+            : 'customer',
         teamMemberId: order.operationsCreatedBy,
         serviceName: order.serviceType || order.bookingKind || 'Booking',
         serviceAmount: order.total,
@@ -1048,7 +1086,14 @@ export class BookingService {
         taskId: String(task._id),
         taskTitle: task.title,
         customerUid: task.requesterUid,
-        postedBy: task.operationsCreated || task.isTeamPosted ? 'team_member' : 'customer',
+        postedBy:
+          typeof task.isTeamPosted === 'boolean'
+            ? task.isTeamPosted
+              ? 'team_member'
+              : 'customer'
+            : excludedProfileIds.has(String(task.requesterUid || task.requesterId || '').trim())
+              ? 'team_member'
+              : 'customer',
         serviceName: task.title || 'Cancelled work',
         serviceAmount: task.budget?.amount,
         occurredAt: task.cancelledAt?.toISOString() || task.updatedAt?.toISOString(),

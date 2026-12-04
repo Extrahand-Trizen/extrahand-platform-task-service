@@ -1361,6 +1361,26 @@ TaskSchema.index(
 );
 TaskSchema.index({ serviceFlowType: 1, bookingKind: 1, status: 1 });
 TaskSchema.index({ serviceType: 1, bookingKind: 1, status: 1 });
+TaskSchema.index(
+  { status: 1, cancellationRefundStatus: 1, updatedAt: -1, _id: -1 },
+  {
+    name: "cancelled_refund_follow_up_updated",
+    partialFilterExpression: {
+      status: "cancelled",
+      cancellationRefundStatus: "pending_admin",
+    },
+  },
+);
+TaskSchema.index(
+  { status: 1, cancellationRefundStatus: 1, requesterId: 1 },
+  {
+    name: "cancelled_refund_follow_up_requester",
+    partialFilterExpression: {
+      status: "cancelled",
+      cancellationRefundStatus: "pending_admin",
+    },
+  },
+);
 TaskSchema.index({ 'consultationState.projectTaskId': 1 });
 TaskSchema.index({ 'consultationState.projectBookingOrderId': 1 });
 TaskSchema.index({ 'consultationState.sourceTaskId': 1 });

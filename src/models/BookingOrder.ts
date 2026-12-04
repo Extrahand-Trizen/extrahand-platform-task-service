@@ -271,6 +271,13 @@ BookingOrderSchema.index(
   { status: 1, scheduledDate: 1 },
   { name: 'booking_status_scheduled_date' },
 );
+BookingOrderSchema.index(
+  { refundFollowUpStatus: 1, updatedAt: -1, _id: -1 },
+  {
+    name: 'booking_order_refund_status_updated',
+    partialFilterExpression: { refundFollowUpStatus: 'pending_admin' },
+  },
+);
 
 const BookingOrder: Model<IBookingOrder> =
   mongoose.models.BookingOrder || mongoose.model<IBookingOrder>('BookingOrder', BookingOrderSchema);
