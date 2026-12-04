@@ -9,6 +9,7 @@ import {
 } from '../constants/quickCommerce';
 import { NotificationClient } from './NotificationClient';
 import { InAppNotificationClient } from '../clients/InAppNotificationClient';
+import { AssignmentService } from './AssignmentService';
 
 // ─── Haversine Distance ──────────────────────────────────────────────────────
 
@@ -21,6 +22,24 @@ function haversineKm(lat1: number, lon1: number, lat2: number, lon2: number): nu
       Math.cos(lat2 * (Math.PI / 180)) *
       Math.sin(dLon / 2) ** 2;
   return EARTH_RADIUS_KM * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+}
+
+function validCoordinatePair(value: unknown): [number, number] | null {
+  if (!Array.isArray(value) || value.length !== 2) return null;
+  const [longitude, latitude] = value;
+  if (
+    typeof longitude !== 'number' ||
+    typeof latitude !== 'number' ||
+    !Number.isFinite(longitude) ||
+    !Number.isFinite(latitude) ||
+    longitude < -180 ||
+    longitude > 180 ||
+    latitude < -90 ||
+    latitude > 90
+  ) {
+    return null;
+  }
+  return [longitude, latitude];
 }
 
 // ─── Interfaces ──────────────────────────────────────────────────────────────
@@ -368,7 +387,8 @@ export class QcOrderAutoAssignService {
         coords = (await QcOrderAutoAssignService.resolveShopCoordinates(order.sellerId, order.shopName)) ?? undefined;
       }
 
-      if (!coords || coords.length !== 2) {
+      const validShopCoordinates = validCoordinatePair(coords);
+      if (!validShopCoordinates) {
         logger.info('[QcOrderNotify] No shop coordinates available, skipping notification', {
           orderId,
           orderNumber: order.orderNumber,
@@ -376,14 +396,7 @@ export class QcOrderAutoAssignService {
         return { success: false, notifiedCount: 0, candidateUids: [], reason: 'No shop coordinates available' };
       }
 
-      const [shopLng, shopLat] = coords;
-      if (typeof shopLng !== 'number' || typeof shopLat !== 'number' || (shopLng === 0 && shopLat === 0)) {
-        logger.info('[QcOrderNotify] Invalid shop coordinates, skipping notification', {
-          orderId,
-          orderNumber: order.orderNumber,
-        });
-        return { success: false, notifiedCount: 0, candidateUids: [], reason: 'Invalid shop coordinates' };
-      }
+      const [shopLng, shopLat] = validShopCoordinates;
 
       const Profile = mongoose.connection.collection('profiles');
       const profiles = await Profile.find({
@@ -422,24 +435,20 @@ export class QcOrderAutoAssignService {
           (p.activeForQCommerce === true || pp.activeForQCommerce === true || pp.activeForQCommerceOrders === true);
         if (!isQcActive) continue;
 
-        // Resolve partner location (prefer live GPS, fallback to home)
-        const liveLoc = (p.location as { coordinates?: number[] } | undefined)?.coordinates
-          || (p.currentLocation as { coordinates?: number[] } | undefined)?.coordinates
-          || (p.liveLocation as { coordinates?: number[] } | undefined)?.coordinates;
-        const homeLoc = (p.homeLocation as { coordinates?: number[] } | undefined)?.coordinates;
-        const partnerCoords =
-          Array.isArray(liveLoc) && liveLoc.length === 2 && (liveLoc[0] !== 0 || liveLoc[1] !== 0)
-            ? liveLoc
-            : Array.isArray(homeLoc) && homeLoc.length === 2 && (homeLoc[0] !== 0 || homeLoc[1] !== 0)
-            ? homeLoc
-            : null;
-
+        // Use live GPS only; home coordinates do not establish current availability.
+        const partnerCoords = [
+          p.currentLocation?.coordinates,
+          p.liveLocation?.coordinates,
+          p.location?.coordinates,
+          pp.currentLocation?.coordinates,
+          pp.liveLocation?.coordinates,
+          pp.location?.coordinates,
+        ]
+          .map(validCoordinatePair)
+          .find((coordinates): coordinates is [number, number] => coordinates !== null) || null;
         if (!partnerCoords) continue;
 
         const [partnerLng, partnerLat] = partnerCoords;
-        if (typeof partnerLng !== 'number' || typeof partnerLat !== 'number' || (partnerLng === 0 && partnerLat === 0)) {
-          continue;
-        }
 
         const calculatedDist = haversineKm(shopLat, shopLng, partnerLat, partnerLng);
         if (calculatedDist > maxDistanceKm) continue;
@@ -478,20 +487,51 @@ export class QcOrderAutoAssignService {
         return { success: true, notifiedCount: 0, candidateUids: [], reason: 'No eligible partners within 3.0 km' };
       }
 
-      const candidateUids = candidates.map((c) => c.uid);
+      const eligibilityResults = await Promise.all(
+        candidates.map(async (candidate) => {
+          const eligibility = await AssignmentService.getQcPartnerEligibility({
+            orderId: String(order.orderId),
+            partnerUid: candidate.uid,
+            partnerProfileId: candidate.profileId,
+          });
+          if (!eligibility.eligible) {
+            logger.info('[QcOrderNotify] Skipping partner who is not assignable', {
+              orderId,
+              partnerProfileId: candidate.profileId,
+              reasons: eligibility.reasons,
+            });
+            return null;
+          }
+          return candidate;
+        }),
+      );
+      const assignableCandidates = eligibilityResults.filter(
+        (candidate): candidate is PartnerCandidate => candidate !== null,
+      );
+
+      if (assignableCandidates.length === 0) {
+        return {
+          success: true,
+          notifiedCount: 0,
+          candidateUids: [],
+          reason: 'No candidates passed Quick Commerce assignment eligibility',
+        };
+      }
+
+      const eligibleCandidateUids = assignableCandidates.map((c) => c.uid);
       const title = 'New Quick Commerce Order Available!';
       const shopName = order.shopName || 'Nearby Store';
 
-      logger.info(`📢 [QcOrderNotify] Broadcasting notification to ${candidates.length} nearby partners for order #${order.orderNumber}: ${candidateUids.join(', ')}`);
+      logger.info(`📢 [QcOrderNotify] Broadcasting notification to ${assignableCandidates.length} eligible partners for order #${order.orderNumber}: ${eligibleCandidateUids.join(', ')}`);
 
       // 1. Send push notifications via NotificationClient to each candidate with localized distance
-      await Promise.allSettled(
-        candidates.map(async (c) => {
+      const pushResults = await Promise.all(
+        assignableCandidates.map(async (c) => {
           const distText = c.distKm != null ? `${c.distKm} km away` : 'nearby';
           const body = `New order from ${shopName} (${distText}). Tap to apply now!`;
 
           try {
-            await NotificationClient.send({
+            const sent = await NotificationClient.send({
               eventKey: 'TASK_NEARBY',
               category: 'recommendedTaskAlerts',
               recipients: [c.uid],
@@ -509,16 +549,21 @@ export class QcOrderAutoAssignService {
                 distance: c.distKm,
               },
             });
+            return { candidate: c, pushStatus: sent ? 'sent' as const : 'failed' as const };
           } catch (notifErr: any) {
             logger.warn(`[QcOrderNotify] Failed to send push to partner ${c.uid}:`, notifErr?.message);
+            return { candidate: c, pushStatus: 'failed' as const };
           }
         }),
       );
+      const candidateUids = pushResults
+        .filter((result) => result.pushStatus === 'sent')
+        .map((result) => result.candidate.uid);
 
       // 2. In-App Notification Center
       try {
         await InAppNotificationClient.sendBatch({
-          userIds: candidateUids,
+          userIds: eligibleCandidateUids,
           title,
           body: `New Quick Commerce order available from ${shopName}. Tap to apply!`,
           type: 'info',
@@ -542,28 +587,50 @@ export class QcOrderAutoAssignService {
         const conn = await QcDatabase.getQcConnection();
         const CustomerOrder = conn.collection('customerorders');
         const now = new Date();
+        const orderFilter = {
+          $or: [
+            ...(mongoose.Types.ObjectId.isValid(orderId) ? [{ _id: new mongoose.Types.ObjectId(orderId) }] : []),
+            { orderNumber: order.orderNumber },
+          ],
+        };
+        const storedOrder = await CustomerOrder.findOne(orderFilter, {
+          projection: { notifiedCandidates: 1 },
+        });
+        const mergedCandidates = new Map<string, Record<string, unknown>>();
+        for (const candidate of Array.isArray(storedOrder?.notifiedCandidates)
+          ? storedOrder.notifiedCandidates
+          : []) {
+          const key = String(candidate.partnerUid || candidate.partnerId || '');
+          if (key) mergedCandidates.set(key, candidate);
+        }
+        for (const { candidate, pushStatus } of pushResults) {
+          const key = candidate.uid || candidate.profileId;
+          mergedCandidates.set(key, {
+            ...mergedCandidates.get(key),
+            partnerId: candidate.profileId,
+            partnerUid: candidate.uid,
+            name: candidate.name,
+            phone: candidate.phone || null,
+            distKm: candidate.distKm,
+            rating: candidate.rating,
+            pushStatus,
+            pushSentAt: pushStatus === 'sent' ? now : null,
+            pushDeliveryConfirmedAt: pushStatus === 'sent' ? now : null,
+            responseStatus: 'pending',
+            notifiedAt: now,
+          });
+        }
+        const notifiedCandidates = Array.from(mergedCandidates.values());
         await CustomerOrder.updateOne(
-          {
-            $or: [
-              ...(mongoose.Types.ObjectId.isValid(orderId) ? [{ _id: new mongoose.Types.ObjectId(orderId) }] : []),
-              { orderNumber: order.orderNumber },
-            ],
-          },
+          orderFilter,
           {
             $set: {
               dispatchNotifiedAt: now,
-              notifiedPartnerCount: candidates.length,
-              notifiedCandidates: candidates.map((c) => ({
-                partnerId: c.profileId,
-                partnerUid: c.uid,
-                name: c.name,
-                phone: c.phone || null,
-                distKm: c.distKm,
-                rating: c.rating,
-                pushStatus: 'sent',
-                responseStatus: 'pending',
-                notifiedAt: now,
-              })),
+              notifiedPartnerCount: notifiedCandidates.filter(
+                (candidate) =>
+                  candidate.pushStatus === 'sent' && Boolean(candidate.pushDeliveryConfirmedAt),
+              ).length,
+              notifiedCandidates,
             },
           },
         );
@@ -571,10 +638,138 @@ export class QcOrderAutoAssignService {
         logger.warn('[QcOrderNotify] Failed to persist notified candidates to customerorders:', dbErr?.message);
       }
 
-      return { success: true, notifiedCount: candidates.length, candidateUids };
+      return { success: true, notifiedCount: candidateUids.length, candidateUids };
     } catch (err: any) {
       logger.error(`[QcOrderNotify] Error notifying partners for order ${orderId}:`, err);
       return { success: false, notifiedCount: 0, candidateUids: [], reason: err?.message };
     }
+  }
+
+  static async notifyPartner(
+    order: QcOrderShopInfo,
+    target: { partnerUid: string; partnerProfileId: string },
+  ): Promise<{
+    success: boolean;
+    notifiedCount: number;
+    candidateUids: string[];
+    pushStatus?: 'sent' | 'failed';
+    partnerName?: string;
+    partnerPhone?: string;
+    distanceKm?: number | null;
+    reason?: string;
+    reasons?: string[];
+  }> {
+    const eligibility = await AssignmentService.getQcPartnerEligibility({
+      orderId: order.orderId,
+      partnerUid: target.partnerUid,
+      partnerProfileId: target.partnerProfileId,
+    });
+    if (!eligibility.eligible) {
+      return {
+        success: false,
+        notifiedCount: 0,
+        candidateUids: [],
+        reason: eligibility.reasons.join('; '),
+        reasons: eligibility.reasons,
+      };
+    }
+
+    const profile = await mongoose.connection.collection('profiles').findOne({
+      _id: new mongoose.Types.ObjectId(target.partnerProfileId),
+      uid: target.partnerUid,
+    });
+    if (!profile) {
+      return {
+        success: false,
+        notifiedCount: 0,
+        candidateUids: [],
+        reason: 'Partner profile identity could not be verified',
+      };
+    }
+
+    const partnerName = String(
+      profile.name ||
+      profile.fullName ||
+      `${profile.first_name || ''} ${profile.last_name || ''}`.trim() ||
+      'Delivery Partner',
+    );
+    const partnerPhone = String(
+      profile.phone || profile.phone_number || profile.phoneNumber || profile.mobile || '',
+    );
+    const shopName = order.shopName || 'Nearby Store';
+    const title = 'New Quick Commerce Order Available!';
+    const distanceKm = typeof eligibility.checks.distanceKm === 'number'
+      ? eligibility.checks.distanceKm
+      : null;
+
+    let pushSent = false;
+    try {
+      pushSent = await NotificationClient.send({
+        eventKey: 'TASK_NEARBY',
+        category: 'recommendedTaskAlerts',
+        recipients: [target.partnerUid],
+        entity: { type: 'task', id: order.orderId },
+        title,
+        body: `New order from ${shopName}${distanceKm == null ? '' : ` (${distanceKm.toFixed(1)} km away)`}. Tap to apply now!`,
+        data: {
+          orderId: order.orderId,
+          orderNumber: order.orderNumber,
+          shopName: order.shopName,
+          bookingSource: 'quick_commerce',
+          eventKey: 'TASK_NEARBY',
+          action: 'apply_qc_order',
+          recipientRole: 'partner',
+          distance: distanceKm,
+        },
+      });
+    } catch (error) {
+      logger.warn('[QcOrderNotify] Failed to send targeted push notification', {
+        orderId: order.orderId,
+        partnerUid: target.partnerUid,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+
+    try {
+      const inAppSent = await InAppNotificationClient.send({
+        userId: target.partnerUid,
+        title,
+        body: `New Quick Commerce order available from ${shopName}. Tap to apply!`,
+        type: 'info',
+        category: 'recommendedTaskAlerts',
+        data: {
+          orderId: order.orderId,
+          orderNumber: order.orderNumber,
+          shopName: order.shopName,
+          bookingSource: 'quick_commerce',
+          eventKey: 'TASK_NEARBY',
+          action: 'apply_qc_order',
+          recipientRole: 'partner',
+        },
+      });
+      if (!inAppSent) {
+        logger.warn('[QcOrderNotify] Targeted in-app notification was not delivered', {
+          orderId: order.orderId,
+          partnerUid: target.partnerUid,
+        });
+      }
+    } catch (error) {
+      logger.warn('[QcOrderNotify] Failed to send targeted in-app notification', {
+        orderId: order.orderId,
+        partnerUid: target.partnerUid,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+
+    return {
+      success: true,
+      notifiedCount: pushSent ? 1 : 0,
+      candidateUids: pushSent ? [target.partnerUid] : [],
+      pushStatus: pushSent ? 'sent' : 'failed',
+      partnerName,
+      partnerPhone,
+      distanceKm,
+      reason: pushSent ? undefined : 'Push service did not confirm delivery to a partner device',
+    };
   }
 }

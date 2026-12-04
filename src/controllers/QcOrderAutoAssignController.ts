@@ -33,6 +33,45 @@ export class QcOrderAutoAssignController {
     res.json({ success: true, data: result });
   }
 
+  static async notifyPartner(req: Request, res: Response): Promise<void> {
+    const {
+      orderId,
+      orderNumber,
+      sellerId,
+      shopName,
+      shopAddress,
+      deliveryFee,
+      partnerUid,
+      partnerProfileId,
+    } = req.body;
+
+    if (!orderId || !orderNumber || !partnerUid || !partnerProfileId) {
+      res.status(400).json({
+        success: false,
+        error: 'orderId, orderNumber, partnerUid, and partnerProfileId are required',
+      });
+      return;
+    }
+
+    const result = await QcOrderAutoAssignService.notifyPartner(
+      {
+        orderId,
+        orderNumber,
+        sellerId,
+        shopName,
+        shopAddress,
+        deliveryFee,
+      },
+      { partnerUid, partnerProfileId },
+    );
+
+    res.json({
+      success: result.success,
+      error: result.success ? undefined : result.reason,
+      data: result,
+    });
+  }
+
   /**
    * Service-to-service: legacy auto-assign route now delegates to notifyAvailable
    * so orders remain open for manual application without auto-assignment.

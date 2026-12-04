@@ -84,6 +84,12 @@ router.post(
   asyncHandler(QcOrderAutoAssignController.notifyAvailable)
 );
 
+router.post(
+  '/qc/internal/notify-partner',
+  serviceAuthMiddleware,
+  asyncHandler(QcOrderAutoAssignController.notifyPartner)
+);
+
 // Quick Commerce: auto-assign route delegates to notify-available (service-to-service)
 router.post(
   '/qc/internal/auto-assign',

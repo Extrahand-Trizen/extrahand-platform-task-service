@@ -272,10 +272,7 @@ export class Config {
   }
 
   static get QC_MONGODB_URI(): string {
-    return (
-      this.env.QC_MONGODB_URI ||
-      'mongodb+srv://user:user@cluster0.tfvlujk.mongodb.net/?retryWrites=true&w=majority&appName=Cluster0'
-    );
+    return this.env.QC_MONGODB_URI || '';
   }
 
   static get QC_MONGODB_DB(): string {

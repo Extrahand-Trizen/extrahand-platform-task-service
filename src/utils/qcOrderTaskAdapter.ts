@@ -4,14 +4,303 @@ import { QcDatabase } from '../config/qcDatabase';
 import { QC_DEFAULT_DELIVERY_FEE_INR } from '../constants/quickCommerce';
 
 export function unassignedQcOrderFilter(): Record<string, unknown> {
+  const noAssignmentValue = { $in: [null, ''] };
+  return {
+    partnerId: noAssignmentValue,
+    assigneeId: noAssignmentValue,
+    partnerUid: noAssignmentValue,
+    assigneeUid: noAssignmentValue,
+    'assignedTo.userId': noAssignmentValue,
+    'assignedTo.profileId': noAssignmentValue,
+    assignmentStatus: { $in: ['pending', 'PENDING', '', null] },
+  };
+}
+
+const QC_AVAILABLE_ORDER_STATUSES = [
+  'PAID',
+  'PLACED',
+  'CONFIRMED',
+  'PENDING_ACCEPT',
+  'ACCEPTED',
+  'OPEN',
+  'open',
+];
+
+const QC_TERMINAL_ORDER_STATUSES = new Set([
+  'CANCELLED',
+  'FAILED',
+  'DELIVERED',
+  'COMPLETED',
+]);
+
+const QC_TERMINAL_FULFILLMENT_STATUSES = new Set([
+  'CANCELLED',
+  'FAILED',
+  'COMPLETED',
+  'REJECTED',
+]);
+
+const QC_TERMINAL_FULFILLMENT_STATUS_PATTERN =
+  /^(CANCELLED|FAILED|COMPLETED|REJECTED|IN_TRANSIT|OUT_FOR_DELIVERY|HANDED_OVER|PICKED_UP)$/i;
+
+const QC_PICKUP_STARTED_STATUSES = new Set([
+  'STARTED',
+  'IN_PROGRESS',
+  'IN_TRANSIT',
+  'OUT_FOR_DELIVERY',
+  'HANDED_OVER',
+  'PICKED_UP',
+]);
+
+const QC_PICKUP_STARTED_FULFILLMENT_STATUSES = new Set([
+  'IN_TRANSIT',
+  'OUT_FOR_DELIVERY',
+  'HANDED_OVER',
+  'PICKED_UP',
+]);
+
+interface QcOrderAssignmentState {
+  status?: unknown;
+  fulfillmentStatus?: unknown;
+  assignmentStatus?: unknown;
+  fulfillmentEvents?: unknown;
+  executionPhase?: unknown;
+  onTheWayAt?: unknown;
+  pickedUpAt?: unknown;
+  scannedAt?: unknown;
+  customerTransitStartedAt?: unknown;
+  partnerId?: unknown;
+  assigneeId?: unknown;
+  partnerUid?: unknown;
+  assigneeUid?: unknown;
+  partnerAcceptedAt?: unknown;
+  confirmed?: unknown;
+  assignedTo?: {
+    userId?: unknown;
+    profileId?: unknown;
+  } | null;
+}
+
+function hasQcOrderAssignment(order: QcOrderAssignmentState): boolean {
+  return [
+    order.partnerId,
+    order.assigneeId,
+    order.partnerUid,
+    order.assigneeUid,
+    order.assignedTo?.userId,
+    order.assignedTo?.profileId,
+  ].some((value) => value !== null && value !== undefined && String(value).trim() !== '');
+}
+
+export function isTerminalQcOrder(order: QcOrderAssignmentState): boolean {
+  const status = String(order.status || '').toUpperCase();
+  const fulfillmentStatus = String(order.fulfillmentStatus || '').toUpperCase();
+  return (
+    QC_TERMINAL_ORDER_STATUSES.has(status) ||
+    QC_TERMINAL_FULFILLMENT_STATUSES.has(fulfillmentStatus)
+  );
+}
+
+export function isQcOrderPastPickupOrHandover(order: QcOrderAssignmentState): boolean {
+  const status = String(order.status || '').toUpperCase();
+  const fulfillmentStatus = String(order.fulfillmentStatus || '').toUpperCase();
+  const executionPhase = String(order.executionPhase || '').toUpperCase();
+  const hasPickupTimestamp = [
+    order.onTheWayAt,
+    order.pickedUpAt,
+    order.scannedAt,
+    order.customerTransitStartedAt,
+  ].some((value) => value !== null && value !== undefined && value !== '');
+  const hasPickupEvent =
+    Array.isArray(order.fulfillmentEvents) &&
+    order.fulfillmentEvents.some((event) => {
+      if (!event || typeof event !== 'object' || Array.isArray(event)) return false;
+      const action = String((event as { action?: unknown }).action || '').toUpperCase();
+      return action === 'PICKED_UP' || action === 'HANDED_OVER';
+    });
+
+  return (
+    QC_PICKUP_STARTED_STATUSES.has(status) ||
+    QC_PICKUP_STARTED_FULFILLMENT_STATUSES.has(fulfillmentStatus) ||
+    executionPhase === 'ON_THE_WAY' ||
+    hasPickupTimestamp ||
+    hasPickupEvent
+  );
+}
+
+export function qcFulfillmentStatusAfterUnassignment(
+  order: QcOrderAssignmentState,
+): string {
+  const fulfillmentStatus = String(order.fulfillmentStatus || '').toUpperCase();
+  const partnerHasAccepted = Boolean(order.partnerAcceptedAt || order.confirmed);
+  if (fulfillmentStatus === 'ACCEPTED' && partnerHasAccepted) {
+    return 'PENDING_ACCEPT';
+  }
+  return fulfillmentStatus || 'PENDING_ACCEPT';
+}
+
+export function qcFulfillmentStatusAfterPartnerAssignment(
+  order: QcOrderAssignmentState,
+): string {
+  const fulfillmentStatus = String(order.fulfillmentStatus || '').toUpperCase();
+  return ['PREPARING', 'READY'].includes(fulfillmentStatus)
+    ? fulfillmentStatus
+    : 'PENDING_ACCEPT';
+}
+
+export function qcFulfillmentStatusAfterPartnerAcceptance(
+  currentFulfillmentStatus: unknown,
+): string {
+  const fulfillmentStatus = String(currentFulfillmentStatus || '').toUpperCase();
+  return ['PENDING_ACCEPT', 'ACCEPTED'].includes(fulfillmentStatus)
+    ? 'ACCEPTED'
+    : fulfillmentStatus || 'ACCEPTED';
+}
+
+export function isQcOrderAvailableForAssignment(order: QcOrderAssignmentState): boolean {
+  const status = String(order.status || '').toUpperCase();
+  const assignmentStatus = String(order.assignmentStatus || '').toLowerCase();
+
+  return (
+    !isTerminalQcOrder(order) &&
+    !isQcOrderPastPickupOrHandover(order) &&
+    QC_AVAILABLE_ORDER_STATUSES.includes(status) &&
+    !hasQcOrderAssignment(order) &&
+    (assignmentStatus === '' || assignmentStatus === 'pending')
+  );
+}
+
+export function isQcOrderAvailableForReassignment(
+  order: QcOrderAssignmentState,
+): boolean {
+  const status = String(order.status || '').toUpperCase();
+  const assignmentStatus = String(order.assignmentStatus || '').toLowerCase();
+
+  return (
+    !isTerminalQcOrder(order) &&
+    !isQcOrderPastPickupOrHandover(order) &&
+    status === 'ASSIGNED' &&
+    hasQcOrderAssignment(order) &&
+    (assignmentStatus === '' || assignmentStatus === 'assigned')
+  );
+}
+
+export function availableQcOrderFilter(): Record<string, unknown> {
+  const noPickupTimestamp = { $in: [null, ''] };
+  return {
+    ...unassignedQcOrderFilter(),
+    status: { $in: QC_AVAILABLE_ORDER_STATUSES },
+    fulfillmentStatus: { $not: QC_TERMINAL_FULFILLMENT_STATUS_PATTERN },
+    executionPhase: { $not: /^ON_THE_WAY$/i },
+    onTheWayAt: noPickupTimestamp,
+    pickedUpAt: noPickupTimestamp,
+    scannedAt: noPickupTimestamp,
+    customerTransitStartedAt: noPickupTimestamp,
+    $nor: [
+      {
+        fulfillmentEvents: {
+          $elemMatch: {
+            action: { $in: ['PICKED_UP', 'HANDED_OVER'] },
+          },
+        },
+      },
+    ],
+  };
+}
+
+export function buildQcOrderUnassignmentFields(
+  order: Record<string, any>,
+  reason: string,
+  now: Date = new Date(),
+  unassignedByUid?: string,
+): Record<string, any> {
+  const attempts = Array.isArray(order.assignmentAttempts)
+    ? order.assignmentAttempts.map((attempt: Record<string, any>) => ({ ...attempt }))
+    : [];
+  const partnerId =
+    order.partnerId || order.assigneeId || order.assignedTo?.profileId || order.assignedTo?.userId;
+  const partnerUid =
+    order.partnerUid || order.assigneeUid || order.assignedTo?.userId;
+  const partnerName =
+    order.partnerName ||
+    order.assigneeName ||
+    order.assignedHelperName ||
+    order.assignedToName ||
+    order.assignedTo?.name ||
+    null;
+  const isAssigned = Boolean(
+    partnerId ||
+      partnerUid ||
+      order.assignedAt ||
+    order.assignedTo?.name ||
+    order.assignedHelperName ||
+    order.assignedToName ||
+    order.assigneeName ||
+    order.partnerName ||
+      String(order.assignmentStatus || '').toLowerCase() === 'assigned' ||
+      String(order.status || '').toLowerCase() === 'assigned',
+  );
+
+  if (isAssigned) {
+    let activeAttemptIndex = -1;
+    for (let index = attempts.length - 1; index >= 0; index -= 1) {
+      const attempt = attempts[index];
+      const active = attempt.status === 'assigned' || attempt.status === 'accepted';
+      const samePartner =
+        (!partnerUid && !partnerId) ||
+        (partnerUid && String(attempt.partnerUid || '') === String(partnerUid)) ||
+        (partnerId && String(attempt.partnerId || '') === String(partnerId));
+      if (active && samePartner) {
+        activeAttemptIndex = index;
+        break;
+      }
+    }
+
+    if (activeAttemptIndex >= 0) {
+      attempts[activeAttemptIndex] = {
+        ...attempts[activeAttemptIndex],
+        status: 'unassigned',
+        cancelledAt: now,
+        cancellationReason: reason,
+        cancelledByUid: unassignedByUid || null,
+      };
+    } else {
+      attempts.push({
+        attempt: attempts.length + 1,
+        partnerId: partnerId || null,
+        partnerUid: partnerUid || null,
+        partnerName,
+        partnerPhone: order.partnerPhone || order.assignedTo?.phone || null,
+        assignedAt: order.assignedAt || order.assignedTo?.assignedAt || now,
+        status: 'unassigned',
+        cancelledAt: now,
+        cancellationReason: reason,
+        cancelledByUid: unassignedByUid || null,
+      });
+    }
+  }
+
   return {
     partnerId: null,
-    assigneeId: null,
     partnerUid: null,
+    partnerName: null,
+    partnerPhone: null,
+    assigneeId: null,
     assigneeUid: null,
-    'assignedTo.userId': null,
-    'assignedTo.profileId': null,
-    assignmentStatus: { $in: ['pending', null] },
+    assigneeName: null,
+    assignedHelperName: null,
+    assignedToName: null,
+    assignedTo: null,
+    assignedAt: null,
+    partnerAcceptedAt: null,
+    assignmentStatus: 'pending',
+    assignmentAttempts: attempts,
+    confirmed: false,
+    confirmedAt: null,
+    confirmed_at: null,
+    status: 'open',
+    fulfillmentStatus: qcFulfillmentStatusAfterUnassignment(order),
+    updatedAt: now,
   };
 }
 
@@ -253,19 +542,11 @@ export function normalizeQcOrderToTask(order: Record<string, any>): Record<strin
 }
 
 async function getQcCollections() {
-  try {
-    const conn = await QcDatabase.getQcConnection();
-    return {
-      CustomerOrders: conn.collection('customerorders'),
-      SellerOnboardings: conn.collection('selleronboardings'),
-    };
-  } catch (err) {
-    logger.warn('[qcOrderTaskAdapter] Fallback to primary mongoose connection for QC collections:', err);
-    return {
-      CustomerOrders: mongoose.connection.collection('customerorders'),
-      SellerOnboardings: mongoose.connection.collection('selleronboardings'),
-    };
-  }
+  const conn = await QcDatabase.getQcConnection();
+  return {
+    CustomerOrders: conn.collection('customerorders'),
+    SellerOnboardings: conn.collection('selleronboardings'),
+  };
 }
 
 async function enrichOrderWithSeller(order: any, SellerOnboardings: any) {
@@ -298,10 +579,6 @@ async function enrichOrderWithSeller(order: any, SellerOnboardings: any) {
     logger.debug('[qcOrderTaskAdapter] Could not enrich order with seller details:', err);
   }
 
-  if (!order.shopName) order.shopName = 'ABC Supermarket';
-  if (!order.shopAddress) order.shopAddress = '6-6-7, Main Road, Thagarapuvalasa, Andhra Pradesh 531162';
-  if (!order.shopCoordinates) order.shopCoordinates = [83.3650814, 18.5717122];
-
   return order;
 }
 
@@ -309,18 +586,15 @@ async function enrichOrderWithSeller(order: any, SellerOnboardings: any) {
  * Find a quick commerce order by ID from customerorders collection
  */
 export async function findQcOrderById(taskId: string | mongoose.Types.ObjectId): Promise<any | null> {
-  try {
-    const { CustomerOrders, SellerOnboardings } = await getQcCollections();
-    const query = mongoose.Types.ObjectId.isValid(String(taskId))
-      ? { _id: new mongoose.Types.ObjectId(String(taskId)) }
-      : { orderNumber: taskId };
-    const order = await CustomerOrders.findOne(query);
-    if (!order) return null;
-    return await enrichOrderWithSeller(order, SellerOnboardings);
-  } catch (err) {
-    logger.warn('[qcOrderTaskAdapter] Error finding QC order by ID:', { taskId, error: err });
-    return null;
-  }
+  const { CustomerOrders, SellerOnboardings } = await getQcCollections();
+  const taskIdString = String(taskId);
+  const orderNumber = taskIdString.replace(/^#/, '');
+  const query = mongoose.Types.ObjectId.isValid(taskIdString)
+    ? { _id: new mongoose.Types.ObjectId(taskIdString) }
+    : { orderNumber: { $in: [taskIdString, orderNumber, `#${orderNumber}`] } };
+  const order = await CustomerOrders.findOne(query);
+  if (!order) return null;
+  return await enrichOrderWithSeller(order, SellerOnboardings);
 }
 
 /**
@@ -330,43 +604,95 @@ export async function findQcOrdersForPartner(
   partnerOid: mongoose.Types.ObjectId,
   uid: string,
 ): Promise<any[]> {
-  try {
-    const { CustomerOrders, SellerOnboardings } = await getQcCollections();
-    const orders = await CustomerOrders.find({
-      $or: [
-        { partnerId: partnerOid },
-        { assigneeId: partnerOid },
-        { partnerUid: uid },
-        { assigneeUid: uid },
-        { 'assignedTo.userId': uid },
-        { 'assignedTo.profileId': String(partnerOid) },
+  const { CustomerOrders, SellerOnboardings } = await getQcCollections();
+  const orders = await CustomerOrders.find({
+    $or: [
+      { partnerId: partnerOid, partnerUid: uid },
+      { assigneeId: partnerOid, assigneeUid: uid },
+      { 'assignedTo.profileId': String(partnerOid), 'assignedTo.userId': uid },
+    ],
+    status: {
+      $in: [
+        'assigned',
+        'started',
+        'in_progress',
+        'review',
+        'completed',
+        'DELIVERED',
+        'cancelled',
+        'PAID',
+        'open',
       ],
-      status: {
-        $in: [
-          'assigned',
-          'started',
-          'in_progress',
-          'review',
-          'completed',
-          'DELIVERED',
-          'cancelled',
-          'PAID',
-          'open',
-        ],
-      },
-    })
-      .sort({ partnerAcceptedAt: -1, assignedAt: -1, createdAt: -1 })
-      .toArray();
+    },
+  })
+    .sort({ partnerAcceptedAt: -1, assignedAt: -1, createdAt: -1 })
+    .toArray();
 
-    return await Promise.all(orders.map((o) => enrichOrderWithSeller(o, SellerOnboardings)));
-  } catch (err) {
-    logger.warn('[qcOrderTaskAdapter] Error finding QC orders for partner:', {
-      partnerOid,
-      uid,
-      error: err,
-    });
-    return [];
+  return await Promise.all(orders.map((o) => enrichOrderWithSeller(o, SellerOnboardings)));
+}
+
+/**
+ * Update only if the order still matches the snapshot used for eligibility.
+ */
+export async function updateQcOrderIfUnchanged(
+  orderSnapshot: Record<string, any>,
+  updateFields: Record<string, any>,
+): Promise<any | null> {
+  const { CustomerOrders } = await getQcCollections();
+  const filter = buildQcOrderAssignmentSnapshotFilter(orderSnapshot);
+
+  const result = await CustomerOrders.updateOne(filter, { $set: updateFields });
+  if (result.matchedCount !== 1) return null;
+  return await CustomerOrders.findOne({ _id: orderSnapshot._id });
+}
+
+export function buildQcOrderAssignmentSnapshotFilter(
+  orderSnapshot: Record<string, any>,
+): Record<string, any> {
+  const filter: Record<string, any> = { _id: orderSnapshot._id };
+  const snapshotFields = [
+    'updatedAt',
+    'status',
+    'fulfillmentStatus',
+    'partnerId',
+    'partnerName',
+    'partnerUid',
+    'assigneeId',
+    'assigneeName',
+    'assigneeUid',
+    'assignedHelperName',
+    'assignedToName',
+    'assignedTo.userId',
+    'assignedTo.profileId',
+    'assignedAt',
+    'partnerAcceptedAt',
+    'assignmentStatus',
+    'assignmentAttempts',
+    'confirmed',
+    'confirmedAt',
+    'confirmed_at',
+    'fulfillmentEvents',
+    'executionPhase',
+    'onTheWayAt',
+    'pickedUpAt',
+    'scannedAt',
+    'customerTransitStartedAt',
+  ];
+
+  for (const field of snapshotFields) {
+    const segments = field.split('.');
+    let parent: any = orderSnapshot;
+    for (const segment of segments.slice(0, -1)) {
+      parent = parent?.[segment];
+    }
+    const leaf = segments[segments.length - 1];
+    filter[field] =
+      parent && Object.prototype.hasOwnProperty.call(parent, leaf)
+        ? parent[leaf]
+        : { $exists: false };
   }
+
+  return filter;
 }
 
 /**
