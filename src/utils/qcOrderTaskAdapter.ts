@@ -597,6 +597,25 @@ export async function findQcOrderById(taskId: string | mongoose.Types.ObjectId):
   return await enrichOrderWithSeller(order, SellerOnboardings);
 }
 
+export async function readQcOrdersWithPrimaryFallback<T>(
+  readQc: () => Promise<T>,
+  readPrimary: () => Promise<T>,
+  onQcFailure: (error: unknown) => void,
+  onPrimaryFailure: (error: unknown) => void,
+): Promise<T | null> {
+  try {
+    return await readQc();
+  } catch (qcError) {
+    onQcFailure(qcError);
+    try {
+      return await readPrimary();
+    } catch (primaryError) {
+      onPrimaryFailure(primaryError);
+      return null;
+    }
+  }
+}
+
 /**
  * Find all assigned quick commerce orders for a partner
  */
@@ -604,12 +623,18 @@ export async function findQcOrdersForPartner(
   partnerOid: mongoose.Types.ObjectId,
   uid: string,
 ): Promise<any[]> {
-  const { CustomerOrders, SellerOnboardings } = await getQcCollections();
-  const orders = await CustomerOrders.find({
+  const query = {
     $or: [
-      { partnerId: partnerOid, partnerUid: uid },
-      { assigneeId: partnerOid, assigneeUid: uid },
-      { 'assignedTo.profileId': String(partnerOid), 'assignedTo.userId': uid },
+      { partnerId: partnerOid },
+      { assigneeId: partnerOid },
+      ...(uid
+        ? [
+            { partnerUid: uid },
+            { assigneeUid: uid },
+            { 'assignedTo.userId': uid },
+          ]
+        : []),
+      { 'assignedTo.profileId': String(partnerOid) },
     ],
     status: {
       $in: [
@@ -624,11 +649,41 @@ export async function findQcOrdersForPartner(
         'open',
       ],
     },
-  })
-    .sort({ partnerAcceptedAt: -1, assignedAt: -1, createdAt: -1 })
-    .toArray();
+  };
+  const readOrders = async (collections: {
+    CustomerOrders: any;
+    SellerOnboardings: any;
+  }) => {
+    const orders = await collections.CustomerOrders.find(query)
+      .sort({ partnerAcceptedAt: -1, assignedAt: -1, createdAt: -1 })
+      .toArray();
+    return await Promise.all(
+      orders.map((order: any) => enrichOrderWithSeller(order, collections.SellerOnboardings)),
+    );
+  };
+  const readFromPrimary = async () =>
+    readOrders({
+      CustomerOrders: mongoose.connection.collection('customerorders'),
+      SellerOnboardings: mongoose.connection.collection('selleronboardings'),
+    });
 
-  return await Promise.all(orders.map((o) => enrichOrderWithSeller(o, SellerOnboardings)));
+  const orders = await readQcOrdersWithPrimaryFallback(
+    async () => readOrders(await getQcCollections()),
+    readFromPrimary,
+    (error) =>
+      logger.warn('[qcOrderTaskAdapter] QC partner-order lookup failed; trying primary database', {
+        partnerOid: String(partnerOid),
+        uid,
+        error,
+      }),
+    (error) =>
+      logger.error('[qcOrderTaskAdapter] Partner-order lookup failed in both databases', {
+        partnerOid: String(partnerOid),
+        uid,
+        error,
+      }),
+  );
+  return orders ?? [];
 }
 
 /**
