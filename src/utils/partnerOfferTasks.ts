@@ -70,3 +70,19 @@ export function partnerOfferTaskMongoFilter(): Record<string, unknown> {
     ],
   };
 }
+
+export function partnerMyLeadsTaskMongoFilter(
+  partnerProfileId: unknown,
+): Record<string, unknown> {
+  return {
+    $or: [
+      { partnerId: partnerProfileId },
+      {
+        $and: [
+          partnerOfferTaskMongoFilter(),
+          { assigneeId: partnerProfileId },
+        ],
+      },
+    ],
+  };
+}

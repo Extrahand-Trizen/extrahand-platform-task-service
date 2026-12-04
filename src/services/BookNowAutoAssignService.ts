@@ -1774,15 +1774,18 @@ export class BookNowAutoAssignService {
     }
 
     const eligiblePartners = await BookNowAutoAssignService.findEligiblePartners(task);
+    const [tierResolution, excludedPhones] = await Promise.all([
+      BookNowAutoAssignService.resolveOfferTiers(
+        task,
+        eligiblePartners,
+        preferredPartnerUid,
+      ),
+      BookNowAutoAssignService.getTaskPostedExcludedPhones(),
+    ]);
     const baseDispatchLogs = BookNowAutoAssignService.mergeEligiblePartnersIntoDispatchLog(
       task,
-      await BookNowAutoAssignService.buildDispatchLog(task),
+      task.dispatchLogs || [],
       eligiblePartners,
-    );
-    const tierResolution = await BookNowAutoAssignService.resolveOfferTiers(
-      task,
-      eligiblePartners,
-      preferredPartnerUid,
     );
     const { tiers, configuredStageByUid } = tierResolution;
     const dispatchLogs = BookNowAutoAssignService.tagDispatchStages(
@@ -1790,7 +1793,6 @@ export class BookNowAutoAssignService {
       tiers,
       configuredStageByUid,
     );
-    const excludedPhones = await BookNowAutoAssignService.getTaskPostedExcludedPhones();
     const isTeamPosted = await BookNowAutoAssignService.isExcludedCustomer(task, excludedPhones);
     const notificationTiers = tiers;
     const firstStage = getFirstAvailableOfferStage(tiers);
@@ -1839,6 +1841,12 @@ export class BookNowAutoAssignService {
           dispatchLogs,
         };
       }
+      BookNowAutoAssignService.scheduleDetailedDispatchLogRefresh(
+        taskId,
+        eligiblePartners,
+        tiers,
+        configuredStageByUid,
+      );
       return {
         assigned: false,
         offered: true,
@@ -1878,6 +1886,12 @@ export class BookNowAutoAssignService {
         },
       },
     );
+    BookNowAutoAssignService.scheduleDetailedDispatchLogRefresh(
+      taskId,
+      eligiblePartners,
+      tiers,
+      configuredStageByUid,
+    );
     logger.warn(
       isTeamPosted && eligiblePartners.length > 0
         ? '[BookNowAutoAssign] Team-posted work has eligible candidates; partner notifications are disabled'
@@ -1900,6 +1914,130 @@ export class BookNowAutoAssignService {
           : 'No eligible approved partner found for the work area and schedule',
       dispatchLogs,
     };
+  }
+
+  private static scheduleDetailedDispatchLogRefresh(
+    taskId: mongoose.Types.ObjectId,
+    eligiblePartners: EligiblePartner[],
+    tiers: Record<OfferStage, EligiblePartner[]>,
+    configuredStageByUid: Map<string, OfferStage>,
+  ): void {
+    setImmediate(() => {
+      void BookNowAutoAssignService.refreshDetailedDispatchLog(
+        taskId,
+        eligiblePartners,
+        tiers,
+        configuredStageByUid,
+      ).catch((error) => {
+        logger.error('[BookNowAutoAssign] Failed to refresh detailed dispatch log', {
+          taskId: String(taskId),
+          error: error instanceof Error ? error.message : String(error),
+        });
+      });
+    });
+  }
+
+  private static async refreshDetailedDispatchLog(
+    taskId: mongoose.Types.ObjectId,
+    eligiblePartners: EligiblePartner[],
+    tiers: Record<OfferStage, EligiblePartner[]>,
+    configuredStageByUid: Map<string, OfferStage>,
+  ): Promise<void> {
+    const task = await Task.findById(taskId).lean() as ITask | null;
+    if (!task?.updatedAt) return;
+
+    const detailedLogs = await BookNowAutoAssignService.buildDispatchLog(task);
+    const mergedLogs = BookNowAutoAssignService.mergeEligiblePartnersIntoDispatchLog(
+      task,
+      detailedLogs,
+      eligiblePartners,
+    );
+    const stagedLogs = BookNowAutoAssignService.tagDispatchStages(
+      mergedLogs,
+      tiers,
+      configuredStageByUid,
+    );
+    const currentCandidateById = new Map<string, IDispatchCandidateLog>();
+    for (const area of task.dispatchLogs || []) {
+      for (const candidate of area.candidates) {
+        for (const identifier of [candidate.partnerUid, candidate.partnerId]) {
+          const normalizedIdentifier = String(identifier || '').trim();
+          if (normalizedIdentifier) currentCandidateById.set(normalizedIdentifier, candidate);
+        }
+      }
+    }
+
+    const dispatchLogs = stagedLogs.map((area) => {
+      const candidates = area.candidates.map((candidate) => {
+        const currentCandidate =
+          currentCandidateById.get(String(candidate.partnerUid || '').trim()) ||
+          currentCandidateById.get(String(candidate.partnerId || '').trim());
+        if (!currentCandidate) return candidate;
+        return {
+          ...candidate,
+          status: currentCandidate.status,
+          ...(currentCandidate.responseStatus
+            ? { responseStatus: currentCandidate.responseStatus }
+            : {}),
+          ...(currentCandidate.notifiedAt !== undefined
+            ? { notifiedAt: currentCandidate.notifiedAt }
+            : {}),
+          ...(currentCandidate.respondedAt !== undefined
+            ? { respondedAt: currentCandidate.respondedAt }
+            : {}),
+          dispatchStage: currentCandidate.dispatchStage || candidate.dispatchStage,
+        };
+      });
+      return {
+        ...area,
+        candidates,
+        matchedCategoryCount: candidates.length,
+        eligibleCount: candidates.filter(
+          (candidate) =>
+            candidate.status === 'eligible' ||
+            candidate.status === 'assigned' ||
+            candidate.status === 'notified',
+        ).length,
+        notifiedCount: candidates.filter(
+          (candidate) =>
+            Boolean(candidate.notifiedAt) ||
+            candidate.status === 'notified' ||
+            candidate.status === 'assigned' ||
+            candidate.status === 'timed_out',
+        ).length,
+        acceptedCount: candidates.filter(
+          (candidate) => candidate.responseStatus === 'accepted',
+        ).length,
+        rejectedCount: candidates.filter(
+          (candidate) => candidate.responseStatus === 'rejected',
+        ).length,
+        timedOutCount: candidates.filter(
+          (candidate) => candidate.responseStatus === 'timed_out',
+        ).length,
+        assignedCount: candidates.filter(
+          (candidate) => candidate.status === 'assigned',
+        ).length,
+      };
+    });
+    const dispatchProgress = BookNowAutoAssignService.refreshDispatchProgressCounts(
+      task.dispatchProgress,
+      dispatchLogs,
+    );
+
+    const update = await Task.updateOne(
+      { _id: taskId, updatedAt: task.updatedAt },
+      {
+        $set: {
+          dispatchLogs,
+          ...(dispatchProgress ? { dispatchProgress } : {}),
+        },
+      },
+    );
+    if (!update.matchedCount) {
+      logger.debug('[BookNowAutoAssign] Skipped stale detailed dispatch log refresh', {
+        taskId: String(taskId),
+      });
+    }
   }
 
   static async dispatchBookNowOffers(
