@@ -34,7 +34,10 @@ import {
 } from '../services/BookNowAutoAssignService';
 import { isDeliveryPartner } from '../services/QcOrderAutoAssignService';
 import { undispatchedBookNowOfferFilter } from '../utils/bookNowOfferState';
-import { partnerOfferTaskMongoFilter } from '../utils/partnerOfferTasks';
+import {
+  partnerMyLeadsTaskMongoFilter,
+  partnerOfferTaskMongoFilter,
+} from '../utils/partnerOfferTasks';
 import { hasPartnerJourneyStarted } from '../utils/partnerCancellationPolicy';
 import { emitTaskStatusChanged } from '../socket/socketHandlers';
 import { invalidatePartnerLocationSubject } from '../services/PartnerLocationService';
@@ -1057,10 +1060,7 @@ export class PartnerBookNowController {
 
     const [tasks, qcOrders] = await Promise.all([
       Task.find({
-        $and: [
-          partnerOfferTaskMongoFilter(),
-          { $or: [{ partnerId: partnerOid }, { assigneeId: partnerOid }] },
-        ],
+        ...partnerMyLeadsTaskMongoFilter(partnerOid),
         status: { $in: ['assigned', 'started', 'in_progress', 'review', 'completed', 'cancelled'] },
       })
         .sort({ partnerAcceptedAt: -1 })
