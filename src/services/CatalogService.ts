@@ -162,6 +162,11 @@ type BookNowPackageListItem = {
     sortOrder: number;
     isFeaturedOnHome: boolean;
     featuredSortOrder: number;
+    packageConfig?: {
+      visitCount: number;
+      validityDays: number;
+      cancellationPolicyText: string;
+    };
   } | null;
   primaryImageUrl: string;
   serviceFlow: {
@@ -1438,6 +1443,11 @@ export class CatalogService {
       sortOrder?: number;
       isFeaturedOnHome?: boolean;
       featuredSortOrder?: number;
+      packageConfig?: {
+        visitCount: number;
+        validityDays: number;
+        cancellationPolicyText: string;
+      };
       filterId?: string;
       filterLabel?: string;
     }>;
@@ -1493,6 +1503,17 @@ export class CatalogService {
                 sortOrder: Number(content.sortOrder || 0),
                 isFeaturedOnHome: content.isFeaturedOnHome === true,
                 featuredSortOrder: Number(content.featuredSortOrder || 0),
+                ...(content.packageConfig
+                  ? {
+                      packageConfig: {
+                        visitCount: Number(content.packageConfig.visitCount || 1),
+                        validityDays: Number(content.packageConfig.validityDays || 30),
+                        cancellationPolicyText: String(
+                          content.packageConfig.cancellationPolicyText || '',
+                        ),
+                      },
+                    }
+                  : {}),
               }
             : null,
           primaryImageUrl: Array.isArray(content?.imageUrls) ? String(content?.imageUrls?.[0] || '').trim() : '',
@@ -2033,6 +2054,7 @@ export class CatalogService {
         sortOrder: typeof input.sortOrder === 'number' ? input.sortOrder : 0,
         isFeaturedOnHome: input.isFeaturedOnHome === true,
         featuredSortOrder: typeof input.featuredSortOrder === 'number' ? input.featuredSortOrder : 0,
+        ...(input.packageConfig ? { packageConfig: input.packageConfig } : {}),
         isActive: typeof input.isActive === 'boolean' ? input.isActive : true,
       },
       { upsert: true, new: true },
@@ -2063,6 +2085,7 @@ export class CatalogService {
     if (input.sortOrder !== undefined) update.sortOrder = input.sortOrder;
     if (input.isFeaturedOnHome !== undefined) update.isFeaturedOnHome = input.isFeaturedOnHome;
     if (input.featuredSortOrder !== undefined) update.featuredSortOrder = input.featuredSortOrder;
+    if (input.packageConfig !== undefined) update.packageConfig = input.packageConfig;
     if (input.isActive !== undefined) update.isActive = input.isActive;
 
     const content = await BookNowSkuContent.findByIdAndUpdate(id, { $set: update }, { new: true }).lean();

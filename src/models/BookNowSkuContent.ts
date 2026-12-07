@@ -5,6 +5,12 @@ export interface IBookNowSkuFaqItem {
   answer: string;
 }
 
+export interface IBookNowPackageConfig {
+  visitCount: number;
+  validityDays: number;
+  cancellationPolicyText: string;
+}
+
 export interface IBookNowSkuContent extends Document {
   categorySlug: string;
   skuSlug: string;
@@ -20,6 +26,7 @@ export interface IBookNowSkuContent extends Document {
   sortOrder: number;
   isFeaturedOnHome: boolean;
   featuredSortOrder: number;
+  packageConfig?: IBookNowPackageConfig;
   isActive: boolean;
   createdAt: Date;
   updatedAt: Date;
@@ -29,6 +36,15 @@ const BookNowSkuFaqItemSchema = new Schema<IBookNowSkuFaqItem>(
   {
     question: { type: String, required: true, trim: true },
     answer: { type: String, required: true, trim: true },
+  },
+  { _id: false },
+);
+
+const BookNowPackageConfigSchema = new Schema<IBookNowPackageConfig>(
+  {
+    visitCount: { type: Number, required: true, min: 1, max: 20 },
+    validityDays: { type: Number, required: true, min: 1, max: 365 },
+    cancellationPolicyText: { type: String, trim: true, maxlength: 1000, default: '' },
   },
   { _id: false },
 );
@@ -49,6 +65,7 @@ const BookNowSkuContentSchema = new Schema<IBookNowSkuContent>(
     sortOrder: { type: Number, default: 0 },
     isFeaturedOnHome: { type: Boolean, default: false, index: true },
     featuredSortOrder: { type: Number, default: 0 },
+    packageConfig: { type: BookNowPackageConfigSchema, default: undefined },
     isActive: { type: Boolean, default: true, index: true },
   },
   { timestamps: true },

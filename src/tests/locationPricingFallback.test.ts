@@ -1,6 +1,10 @@
 import assert from 'node:assert/strict';
 import { buildLocationPriceCandidateOrder, skuMatchesSection } from '../services/LocationPricingService';
-import { getSkuOfferPrice, locationAdjustedUnitPrice } from '../utils/skuPricing';
+import {
+  allocatePackageVisitPrice,
+  getSkuOfferPrice,
+  locationAdjustedUnitPrice,
+} from '../utils/skuPricing';
 
 const resolveFallbackHourlyPrice = (basePrice: number, offerPrice: number | null | undefined) => {
   const normalizedBase = Number(basePrice || 0);
@@ -57,6 +61,11 @@ assert.equal(
   locationAdjustedUnitPrice({ clientUnitPrice: 1299, locationPrice: 900, globalPrice: 0, isVariantLine: true }),
   1299,
   'a variant line should keep the client price when the global price is unknown',
+);
+assert.deepEqual(
+  [1, 2, 3].map((visitNumber) => allocatePackageVisitPrice(1000, 3, visitNumber)),
+  [333.33, 333.33, 333.34],
+  'package visit allocations should sum to the package price without losing rounding remainder',
 );
 
 assert.equal(skuMatchesSection({ name: 'AC Uninstallation', slug: 'ac-uninstallation' }, 'uninstall'), true);

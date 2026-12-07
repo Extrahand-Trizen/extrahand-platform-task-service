@@ -45,6 +45,10 @@ export interface IBookingItem extends Document {
   scheduledTimeEnd?: string;
   timeSlot?: 'morning' | 'midday' | 'afternoon' | 'evening';
   durationMinutes?: number;
+  packageGroupId?: string;
+  packageVisitNumber?: number;
+  packageVisitCount?: number;
+  packageAllowedWeekdays?: number[];
   createdAt: Date;
   updatedAt: Date;
 }
@@ -115,6 +119,10 @@ const BookingItemSchema = new Schema<IBookingItem>(
     scheduledTimeEnd: String,
     timeSlot: { type: String, enum: ['morning', 'midday', 'afternoon', 'evening'] },
     durationMinutes: { type: Number, min: 1 },
+    packageGroupId: { type: String, trim: true, index: true },
+    packageVisitNumber: { type: Number, min: 1, max: 20 },
+    packageVisitCount: { type: Number, min: 2, max: 20 },
+    packageAllowedWeekdays: [{ type: Number, min: 0, max: 6 }],
   },
   { timestamps: true }
 );

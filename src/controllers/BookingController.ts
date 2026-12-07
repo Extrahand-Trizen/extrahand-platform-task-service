@@ -178,12 +178,15 @@ export class BookingController {
       scheduledTimeStart,
       scheduledTimeEnd,
       timeSlot,
+      paymentReference: paymentReferenceBody,
+      couponApplied,
       razorpayPaymentId,
       checkoutAttemptId,
       createdByAdminId,
     } = req.body || {};
-    const paymentId =
-      typeof razorpayPaymentId === 'string' ? razorpayPaymentId.trim() : '';
+    const rawPaymentReference = paymentReferenceBody ?? razorpayPaymentId;
+    const paymentReference =
+      typeof rawPaymentReference === 'string' ? rawPaymentReference.trim() : '';
     if (
       typeof customerProfileId !== 'string' ||
       !mongoose.isValidObjectId(customerProfileId) ||
@@ -193,7 +196,11 @@ export class BookingController {
       !scheduledDate ||
       !scheduledTimeStart ||
       !scheduledTimeEnd ||
-      (razorpayPaymentId != null && typeof razorpayPaymentId !== 'string') ||
+      (rawPaymentReference != null && typeof rawPaymentReference !== 'string') ||
+      (couponApplied !== undefined && typeof couponApplied !== 'boolean') ||
+      (paymentReference &&
+        !paymentReference.startsWith('pay_') &&
+        !paymentReference.startsWith('escrow_')) ||
       typeof checkoutAttemptId !== 'string' ||
       !/^[a-zA-Z0-9_-]{8,128}$/.test(checkoutAttemptId) ||
       !['morning', 'midday', 'afternoon', 'evening'].includes(String(timeSlot))
@@ -286,25 +293,38 @@ export class BookingController {
       scheduledTimeEnd: String(scheduledTimeEnd),
       timeSlot,
       fulfillmentType: 'scheduled',
-      ...(paymentId
-        ? {
-            capturedPayment: {
-              razorpayPaymentId: paymentId,
-              expectedCustomerEmail: profile.email ? String(profile.email) : undefined,
-              expectedCustomerPhone: profile.phone ? String(profile.phone) : undefined,
-              createdByAdminId: String(createdByAdminId || '').trim() || undefined,
-            },
-          }
-        : {}),
     });
+    let linkedPayment:
+      | Awaited<ReturnType<typeof BookingService.linkOperationsBookingPayment>>
+      | undefined;
+    if (paymentReference) {
+      const linkedByAdminId = String(createdByAdminId || '').trim();
+      if (!linkedByAdminId) {
+        throw new BadRequestError('Admin identity is required to link a payment');
+      }
+      try {
+        linkedPayment = await BookingService.linkOperationsBookingPayment({
+          orderId: result.order.orderId,
+          paymentReference,
+          couponApplied,
+          linkedByAdminId,
+        });
+      } catch (error) {
+        const detail =
+          error instanceof Error ? error.message : 'Payment verification failed';
+        throw new BadRequestError(
+          `Booking ${result.order.orderId} was created, but payment could not be linked: ${detail}`,
+        );
+      }
+    }
 
     res.status(201).json({
       success: true,
       data: {
-        order: result.order,
+        order: linkedPayment?.order || result.order,
         items: result.items,
-        tasks: result.tasks,
-        escrow: result.escrow,
+        tasks: linkedPayment?.tasks || result.tasks,
+        escrow: linkedPayment?.escrow || result.escrow,
         isPaymentPending: result.isPaymentPending,
       },
     });
@@ -317,14 +337,22 @@ export class BookingController {
     const paymentReference = String(
       req.body?.paymentReference || req.body?.razorpayPaymentId || '',
     ).trim();
+    const couponApplied = req.body?.couponApplied;
     const linkedByAdminId = String(req.body?.linkedByAdminId || '').trim();
-    if (!paymentReference || !linkedByAdminId) {
+    if (couponApplied !== undefined && typeof couponApplied !== 'boolean') {
+      throw new BadRequestError('couponApplied must be a boolean');
+    }
+    if (
+      !paymentReference ||
+      !linkedByAdminId
+    ) {
       throw new BadRequestError('Payment reference and admin identity are required');
     }
 
     const result = await BookingService.linkOperationsBookingPayment({
       orderId: String(req.params.orderId || ''),
       paymentReference,
+      couponApplied,
       linkedByAdminId,
     });
     res.json({
@@ -665,7 +693,13 @@ export class BookingController {
 
   /** Service-to-service: payment-service webhook callback after capture */
   static async paymentCaptured(req: Request, res: Response): Promise<void> {
-    const { bookingOrderId, escrowId, razorpayOrderId, taskId } = req.body;
+    const {
+      bookingOrderId,
+      escrowId,
+      razorpayOrderId,
+      taskId,
+      razorpayPaymentId,
+    } = req.body;
     if (!bookingOrderId || !escrowId || !razorpayOrderId || !taskId) {
       throw new BadRequestError('bookingOrderId, escrowId, razorpayOrderId, taskId required');
     }
@@ -674,6 +708,8 @@ export class BookingController {
       escrowId,
       razorpayOrderId,
       taskId,
+      razorpayPaymentId:
+        typeof razorpayPaymentId === 'string' ? razorpayPaymentId : undefined,
     });
     res.json({ success: true, data: result });
   }

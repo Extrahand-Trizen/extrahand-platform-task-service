@@ -110,7 +110,7 @@ import {
 } from '../utils/reschedulePolicy';
 import { ProfileUtils } from '../utils/ProfileUtils';
 import { LocationPricingService } from './LocationPricingService';
-import { locationAdjustedUnitPrice } from '../utils/skuPricing';
+import { allocatePackageVisitPrice, locationAdjustedUnitPrice } from '../utils/skuPricing';
 import { NOTIFICATION_EVENT_KEYS } from '../constants/notifications';
 import { NotificationClient } from './NotificationClient';
 import { InAppNotificationClient } from '../clients/InAppNotificationClient';
@@ -279,6 +279,10 @@ export type BookingLineInput = {
   bookingKind?: BookingKind;
   serviceType?: string;
   consultationMeta?: ConsultationBookingMeta;
+  packageGroupId?: string;
+  packageVisitNumber?: number;
+  packageVisitCount?: number;
+  packageAllowedWeekdays?: number[];
 };
 
 const VARIANT_PRICED_LINE_FIELDS = ['bathroomCount', 'fridgeDoorType', 'sofaTierId', 'acVariantId', 'applianceVariantId'] as const;
@@ -335,6 +339,10 @@ type ResolvedLine = {
   bookingKind?: BookingKind;
   serviceType?: string;
   consultationMeta?: ConsultationBookingMeta;
+  packageGroupId?: string;
+  packageVisitNumber?: number;
+  packageVisitCount?: number;
+  packageAllowedWeekdays?: number[];
 };
 
 type PendingBookingLine = {
@@ -364,6 +372,10 @@ type PendingBookingLine = {
   bookingKind?: BookingKind;
   serviceType?: string;
   consultationMeta?: ConsultationBookingMeta;
+  packageGroupId?: string;
+  packageVisitNumber?: number;
+  packageVisitCount?: number;
+  packageAllowedWeekdays?: number[];
 };
 
 const MAX_ONE_TIME_RESCHEDULES = 2;
@@ -639,6 +651,10 @@ function serializePendingLine(line: ResolvedLine): PendingBookingLine {
     bookingKind: line.bookingKind,
     serviceType: line.serviceType,
     consultationMeta: line.consultationMeta,
+    packageGroupId: line.packageGroupId,
+    packageVisitNumber: line.packageVisitNumber,
+    packageVisitCount: line.packageVisitCount,
+    packageAllowedWeekdays: line.packageAllowedWeekdays,
   };
 }
 
@@ -675,6 +691,10 @@ function deserializePendingLine(line: PendingBookingLine): ResolvedLine {
     bookingKind: line.bookingKind,
     serviceType: line.serviceType,
     consultationMeta: line.consultationMeta,
+    packageGroupId: line.packageGroupId,
+    packageVisitNumber: line.packageVisitNumber,
+    packageVisitCount: line.packageVisitCount,
+    packageAllowedWeekdays: line.packageAllowedWeekdays,
     skuId: line.skuId && mongoose.Types.ObjectId.isValid(line.skuId)
       ? new mongoose.Types.ObjectId(line.skuId)
       : undefined,
@@ -1251,6 +1271,15 @@ export class BookingService {
     lines: BookingLineInput[],
     address?: BookingAddress,
   ): Promise<{ lines: BookingLineInput[]; quotes: BookNowLineLocationQuote[] }> {
+    const packageVisitPrice = (packagePrice: number, line: BookingLineInput) => {
+      const visitCount = Number(line.packageVisitCount || 1);
+      if (visitCount <= 1) return packagePrice;
+      return allocatePackageVisitPrice(
+        packagePrice,
+        visitCount,
+        Number(line.packageVisitNumber),
+      );
+    };
     const eligible = lines.map((line) =>
       Boolean(address)
       && this.hasClientCatalogLine(line)
@@ -1302,16 +1331,30 @@ export class BookingService {
           quotes.push({ ...clientQuote(line, index), pricingSource: 'global' });
           return line;
         }
-        const catalogTotal = Math.round(catalogUnit * quantity * 100) / 100;
+        const catalogLineUnit = packageVisitPrice(catalogUnit, line);
+        const catalogTotal = Math.round(catalogLineUnit * quantity * 100) / 100;
         quotes.push({
           index,
-          unitPrice: catalogUnit,
+          unitPrice: catalogLineUnit,
           lineTotal: catalogTotal,
           globalUnitPrice: unit,
           pricingSource: 'global',
-          locationAdjusted: catalogUnit !== unit,
+          locationAdjusted: catalogLineUnit !== unit,
         });
-        return { ...line, unitPrice: catalogUnit, lineTotal: catalogTotal };
+        return { ...line, unitPrice: catalogLineUnit, lineTotal: catalogTotal };
+      }
+      if (Number(line.packageVisitCount || 1) > 1) {
+        const locationLineUnit = packageVisitPrice(resolved.effectiveOfferPrice, line);
+        const lineTotal = Math.round(locationLineUnit * quantity * 100) / 100;
+        quotes.push({
+          index,
+          unitPrice: locationLineUnit,
+          lineTotal,
+          globalUnitPrice: unit,
+          pricingSource: resolved.pricingSource,
+          locationAdjusted: resolved.effectiveOfferPrice !== resolved.globalOfferPrice,
+        });
+        return { ...line, unitPrice: locationLineUnit, lineTotal };
       }
       const locationUnit = locationAdjustedUnitPrice({
         clientUnitPrice: unit,
@@ -1418,6 +1461,10 @@ export class BookingService {
       bookingKind: enriched.bookingKind,
       serviceType: enriched.serviceType,
       consultationMeta: enriched.consultationMeta,
+      packageGroupId: normalized.packageGroupId,
+      packageVisitNumber: normalized.packageVisitNumber,
+      packageVisitCount: normalized.packageVisitCount,
+      packageAllowedWeekdays: normalized.packageAllowedWeekdays,
     };
   }
 
@@ -1923,6 +1970,113 @@ export class BookingService {
       };
     });
 
+    const packageCategories = Array.from(
+      new Set(resolvedLinesWithSchedule.map((line) => line.categorySlug)),
+    );
+    const packageContents = (
+      await Promise.all(
+        packageCategories.map((categorySlug) =>
+          CatalogService.listSkuContent({ categorySlug }),
+        ),
+      )
+    ).flat();
+    const packageContentByKey = new Map(
+      packageContents.map((content) => [
+        `${resolveParentCategory(content.categorySlug).slug}::${String(content.skuSlug).trim().toLowerCase()}`,
+        content,
+      ]),
+    );
+    const packageGroups = new Map<
+      string,
+      {
+        categorySlug: string;
+        packageSlug: string;
+        visitCount: number;
+        allowedWeekdays: number[];
+        visitNumbers: number[];
+        dates: Set<string>;
+      }
+    >();
+    const today = formatScheduleDateKey(new Date());
+    for (const line of resolvedLinesWithSchedule) {
+      const content = packageContentByKey.get(
+        `${resolveParentCategory(line.categorySlug).slug}::${line.packageSlug.trim().toLowerCase()}`,
+      );
+      const configuredVisitCount = Number(content?.packageConfig?.visitCount || 1);
+      const hasPackageMetadata = Boolean(
+        line.packageGroupId ||
+          line.packageVisitNumber != null ||
+          line.packageVisitCount != null ||
+          line.packageAllowedWeekdays,
+      );
+      if (configuredVisitCount <= 1) {
+        if (hasPackageMetadata) {
+          throw new BadRequestError('Package visit metadata does not match the configured package');
+        }
+        continue;
+      }
+      if (
+        !line.packageGroupId ||
+        line.packageVisitCount !== configuredVisitCount ||
+        !Number.isInteger(line.packageVisitNumber) ||
+        !Array.isArray(line.packageAllowedWeekdays) ||
+        line.packageAllowedWeekdays.length === 0 ||
+        line.packageAllowedWeekdays.some((day) => !Number.isInteger(day) || day < 0 || day > 6)
+      ) {
+        throw new BadRequestError('Schedule every visit included in this package');
+      }
+      const visitDate = formatScheduleDateKey(line.schedule?.scheduledDateValue);
+      if (!visitDate || !today) {
+        throw new BadRequestError('A valid date is required for every package visit');
+      }
+      const toUtcDay = (dateKey: string) => {
+        const [year, month, day] = dateKey.split('-').map(Number);
+        return Date.UTC(year, month - 1, day);
+      };
+      const purchaseDay = toUtcDay(today);
+      const visitDay = toUtcDay(visitDate);
+      const lastValidDay =
+        purchaseDay + (Number(content?.packageConfig?.validityDays || 30) - 1) * 86400000;
+      const weekday = new Date(visitDay).getUTCDay();
+      if (
+        visitDay < purchaseDay ||
+        visitDay > lastValidDay ||
+        !line.packageAllowedWeekdays.includes(weekday)
+      ) {
+        throw new BadRequestError('Package visits must use selected weekdays within package validity');
+      }
+      const group = packageGroups.get(line.packageGroupId) || {
+        categorySlug: line.categorySlug,
+        packageSlug: line.packageSlug,
+        visitCount: configuredVisitCount,
+        allowedWeekdays: [...line.packageAllowedWeekdays].sort((a, b) => a - b),
+        visitNumbers: [],
+        dates: new Set<string>(),
+      };
+      const normalizedWeekdays = [...line.packageAllowedWeekdays].sort((a, b) => a - b);
+      if (
+        group.categorySlug !== line.categorySlug ||
+        group.packageSlug !== line.packageSlug ||
+        group.visitCount !== configuredVisitCount ||
+        JSON.stringify(group.allowedWeekdays) !== JSON.stringify(normalizedWeekdays) ||
+        group.visitNumbers.includes(line.packageVisitNumber!) ||
+        group.dates.has(visitDate)
+      ) {
+        throw new BadRequestError('Package visit schedule is inconsistent');
+      }
+      group.visitNumbers.push(line.packageVisitNumber!);
+      group.dates.add(visitDate);
+      packageGroups.set(line.packageGroupId, group);
+    }
+    for (const group of packageGroups.values()) {
+      if (
+        group.visitNumbers.length !== group.visitCount ||
+        group.visitNumbers.some((visitNumber) => visitNumber < 1 || visitNumber > group.visitCount)
+      ) {
+        throw new BadRequestError('Schedule every visit included in this package');
+      }
+    }
+
     const dailyLabourLines = resolvedLinesWithSchedule.filter(
       (line) => line.categorySlug === DAILY_LABOUR_CATEGORY.slug,
     );
@@ -2219,6 +2373,10 @@ export class BookingService {
               unitPrice: line.lineTotal / line.quantity,
               lineTotal: line.lineTotal,
               durationMinutes: line.durationMinutes,
+              packageGroupId: line.packageGroupId,
+              packageVisitNumber: line.packageVisitNumber,
+              packageVisitCount: line.packageVisitCount,
+              packageAllowedWeekdays: line.packageAllowedWeekdays,
               skuSnapshot: {
                 name: line.snapshotName,
                 slug: line.packageSlug,
@@ -2373,6 +2531,9 @@ export class BookingService {
         order.paymentEscrowId = escrowResult.escrow.escrowId;
         order.razorpayOrderId =
           escrowResult.order?.id || escrowResult.escrow.razorpayOrderId;
+        order.razorpayPaymentId = escrowResult.escrow.razorpayPaymentId || undefined;
+        order.paymentStatus = escrowResult.escrow.paymentStatus || 'pending';
+        order.escrowStatus = escrowResult.escrow.status || 'pending';
       }
 
       const escrowMeta =
@@ -3354,6 +3515,10 @@ export class BookingService {
           unitPrice: line.lineTotal / line.quantity,
           lineTotal: line.lineTotal,
           taskId: task._id,
+          packageGroupId: line.packageGroupId,
+          packageVisitNumber: line.packageVisitNumber,
+          packageVisitCount: line.packageVisitCount,
+          packageAllowedWeekdays: line.packageAllowedWeekdays,
           skuSnapshot: {
             name: line.snapshotName,
             slug: line.packageSlug,
@@ -3404,6 +3569,7 @@ export class BookingService {
   static async linkOperationsBookingPayment(params: {
     orderId: string;
     paymentReference: string;
+    couponApplied?: boolean;
     linkedByAdminId: string;
   }) {
     const orderId = String(params.orderId || '').trim();
@@ -3437,12 +3603,22 @@ export class BookingService {
         packageSlug: item.skuSnapshot?.slug,
         taskId: String(item.taskId),
       }));
-    const existingEscrow = await PaymentClient.getEscrowByEscrowId(
-      paymentReference,
-      order.customerUid,
-    );
+    const existingEscrow = paymentReference.startsWith('pay_')
+      ? await PaymentClient.getEscrowByRazorpayPaymentId(
+          paymentReference,
+          order.customerUid,
+        )
+      : await PaymentClient.getEscrowByEscrowId(
+          paymentReference,
+          order.customerUid,
+        );
     if (paymentReference.startsWith('escrow_') && !existingEscrow) {
       throw new BadRequestError('Could not load the escrow to verify its current booking');
+    }
+    if (params.couponApplied === true && !existingEscrow) {
+      throw new BadRequestError(
+        'Coupon application cannot be verified without the source escrow and redemption',
+      );
     }
     const destinationTaskIds = tasks.map((task) => String(task._id));
     const destinationHasPaymentConflict = Boolean(
@@ -3504,6 +3680,8 @@ export class BookingService {
           destinationEscrow.refundedAt ||
           Number(paymentData.amount_refunded || 0) > 0 ||
           destinationEscrow.currency?.toUpperCase() !== 'INR' ||
+          Math.round(Number(destinationEscrow.amountInRupees) * 100) !==
+            Math.round(Number(order.total) * 100) ||
           !linkedTaskIds.some((id) => destinationTaskIds.includes(id)) ||
           (destinationEscrow.bookingOrderId &&
             destinationEscrow.bookingOrderId !== order.orderId)
@@ -3516,9 +3694,19 @@ export class BookingService {
       }
     }
     let sourceOrder: typeof order | null = null;
-    if (
+    let allowVerifiedSourceAssociation = false;
+    let allowOrphanedCapturedPayment = false;
+    const sourceEscrowIsPending =
       existingEscrow?.status === 'pending' &&
-      existingEscrow?.paymentStatus === 'pending'
+      existingEscrow?.paymentStatus === 'pending';
+    const sourceEscrowIsCaptured =
+      existingEscrow?.status === 'held' &&
+      existingEscrow?.paymentStatus === 'captured';
+    if (
+      existingEscrow &&
+      (sourceEscrowIsPending || sourceEscrowIsCaptured) &&
+      existingEscrow.bookingOrderId !== order.orderId &&
+      !destinationTaskIds.includes(String(existingEscrow.taskId || ''))
     ) {
       if (
         ['cancelled', 'refunded'].includes(order.status) ||
@@ -3532,11 +3720,50 @@ export class BookingService {
       const sourceOrderFilters: Record<string, unknown>[] = [
         { paymentEscrowId: existingEscrow.escrowId },
       ];
+      const sourceMetadata =
+        existingEscrow.metadata &&
+        typeof existingEscrow.metadata === 'object'
+          ? existingEscrow.metadata
+          : {};
+      const sourceLineItemTaskIds = Array.isArray(sourceMetadata.bookNowLineItems)
+        ? sourceMetadata.bookNowLineItems
+            .map((item: unknown) =>
+              item && typeof item === 'object'
+                ? String((item as Record<string, unknown>).taskId || '').trim()
+                : '',
+            )
+            .filter(Boolean)
+        : [];
+      const sourceTaskIds = [
+        String(existingEscrow.taskId || '').trim(),
+        ...sourceLineItemTaskIds,
+      ]
+        .filter(
+          (taskId, index, all) =>
+            taskId &&
+            !destinationTaskIds.includes(taskId) &&
+            !taskId.startsWith('booknow-pending-') &&
+            all.indexOf(taskId) === index,
+        );
+      const sourcePendingOrderId = String(existingEscrow.taskId || '').startsWith(
+        'booknow-pending-',
+      )
+        ? String(existingEscrow.taskId).slice('booknow-pending-'.length)
+        : '';
+      const sourceBookingOrderIds = [
+        existingEscrow.bookingOrderId,
+        sourcePendingOrderId,
+      ].filter(
+        (id): id is string => Boolean(id) && id !== order.orderId,
+      );
       if (
         existingEscrow.bookingOrderId &&
         existingEscrow.bookingOrderId !== order.orderId
       ) {
         sourceOrderFilters.push({ orderId: existingEscrow.bookingOrderId });
+      }
+      if (sourcePendingOrderId && sourcePendingOrderId !== order.orderId) {
+        sourceOrderFilters.push({ orderId: sourcePendingOrderId });
       }
       const sourceOrders = await BookingOrder.find({
         orderId: { $ne: order.orderId },
@@ -3548,14 +3775,45 @@ export class BookingService {
         throw new ConflictError('Pending payment is referenced by multiple bookings');
       }
       sourceOrder = sourceOrders[0] || null;
-      if (
-        existingEscrow.bookingOrderId &&
-        existingEscrow.bookingOrderId !== order.orderId &&
-        !sourceOrder
-      ) {
-        throw new ConflictError('Original booking could not be verified for reassignment');
+      const validSourceTaskIds = sourceTaskIds.filter((id) =>
+        mongoose.isValidObjectId(id),
+      );
+      if (validSourceTaskIds.length !== sourceTaskIds.length) {
+        throw new ConflictError(
+          'Original payment task could not be verified for reassignment',
+        );
+      }
+      const sourceTaskFilters: Record<string, unknown>[] = [];
+      if (sourceBookingOrderIds.length > 0) {
+        sourceTaskFilters.push({
+          bookingOrderId: { $in: sourceBookingOrderIds },
+        });
+      }
+      if (validSourceTaskIds.length > 0) {
+        sourceTaskFilters.push({
+          _id: {
+            $in: validSourceTaskIds.map(
+              (id) => new mongoose.Types.ObjectId(id),
+            ),
+          },
+        });
+      }
+      if (sourceTaskFilters.length > 0) {
+        const sourceTasks = await Task.find({ $or: sourceTaskFilters })
+          .select('_id')
+          .lean();
+        if (sourceTasks.length > 0) {
+          throw new ConflictError(
+            'Original payment is still linked to an existing service task and cannot be reassigned',
+          );
+        }
       }
       if (sourceOrder) {
+        if (sourceEscrowIsCaptured) {
+          throw new ConflictError(
+            'Captured payment is still linked to an existing booking and cannot be moved',
+          );
+        }
         if (
           sourceOrder.customerUid !== order.customerUid ||
           sourceOrder.paidAt ||
@@ -3567,12 +3825,21 @@ export class BookingService {
             'Pending payment can only be moved from an unpaid booking with the same customer',
           );
         }
-        const sourceTasks = await Task.find({ bookingOrderId: sourceOrder.orderId })
-          .select('operationsPaymentStatus')
-          .lean();
-        if (sourceTasks.some((task) => task.operationsPaymentStatus === 'paid')) {
-          throw new ConflictError('Payment cannot be moved from a booking with paid tasks');
+        allowVerifiedSourceAssociation = true;
+      } else {
+        const hasMissingSourceBooking =
+          Boolean(
+            existingEscrow.bookingOrderId &&
+              existingEscrow.bookingOrderId !== order.orderId,
+          ) || Boolean(sourcePendingOrderId && sourcePendingOrderId !== order.orderId);
+        const hasMissingSourceTask = sourceTaskIds.length > 0;
+        if (!hasMissingSourceBooking && !hasMissingSourceTask) {
+          throw new ConflictError(
+            'Payment has no verifiable source booking or orphaned task association',
+          );
         }
+        allowVerifiedSourceAssociation = sourceEscrowIsPending;
+        allowOrphanedCapturedPayment = true;
       }
     }
 
@@ -3585,11 +3852,15 @@ export class BookingService {
 
     if (paymentReference.startsWith('escrow_') || existingEscrow) {
       const linkedEscrow = await PaymentClient.linkExistingOperationsBookingEscrow({
-        escrowId: paymentReference,
+        escrowId: existingEscrow?.escrowId || paymentReference,
         taskId: String(tasks[0]._id),
         bookingOrderId: order.orderId,
         posterUid: order.customerUid,
         linkedByAdminId: params.linkedByAdminId,
+        expectedAmountInPaise: Math.round(Number(order.total) * 100),
+        couponApplied: params.couponApplied,
+        allowVerifiedSourceAssociation,
+        allowOrphanedCapturedPayment,
         replaceDestinationEscrowId,
         destinationTaskIds,
         expectedCurrentBookingOrderId: existingEscrow?.bookingOrderId ?? null,
@@ -3648,7 +3919,6 @@ export class BookingService {
         bookingOrderId: order.orderId,
         posterUid: order.customerUid,
         amount: Number(order.total),
-        verifyAmount: false,
         razorpayPaymentId: paymentReference,
         allowedTaskIds: tasks.map((task) => String(task._id)),
         expectedCustomerEmail: profile.email ? String(profile.email) : undefined,
@@ -3665,7 +3935,6 @@ export class BookingService {
         bookingOrderId: order.orderId,
         posterUid: order.customerUid,
         amount: Number(order.total),
-        verifyAmount: false,
         allowedTaskIds: tasks.map((task) => String(task._id)),
         taskAmount: Number(order.subtotal),
         taskCategory: String(tasks[0].category || ''),
@@ -3714,8 +3983,59 @@ export class BookingService {
     order.paymentEscrowId = escrowResult.escrow.escrowId;
     order.razorpayOrderId =
       escrowResult.order?.id || escrowResult.escrow.razorpayOrderId;
+    order.razorpayPaymentId =
+      escrowResult.escrow.razorpayPaymentId ||
+      (paymentReference.startsWith('pay_') ? paymentReference : undefined);
+    order.paymentStatus = String(escrowResult.escrow.paymentStatus || 'pending');
+    order.escrowStatus = String(escrowResult.escrow.status || 'pending');
+    const sourceMetadata =
+      existingEscrow?.metadata &&
+      typeof existingEscrow.metadata === 'object'
+        ? existingEscrow.metadata
+        : {};
+    if (sourceMetadata.couponCode) {
+      order.couponCode = String(sourceMetadata.couponCode);
+      order.couponId = sourceMetadata.couponId
+        ? String(sourceMetadata.couponId)
+        : null;
+      order.couponDiscount =
+        sourceMetadata.couponDiscount != null
+          ? Number(sourceMetadata.couponDiscount)
+          : null;
+      order.totalBeforeCoupon =
+        sourceMetadata.totalBeforeCoupon != null
+          ? Number(sourceMetadata.totalBeforeCoupon)
+          : Number(order.total);
+      order.totalAfterCoupon =
+        sourceMetadata.totalAfterCoupon != null
+          ? Number(sourceMetadata.totalAfterCoupon)
+          : null;
+      const breakdown =
+        sourceMetadata.amountBreakdown &&
+        typeof sourceMetadata.amountBreakdown === 'object'
+          ? (sourceMetadata.amountBreakdown as Record<string, unknown>)
+          : {};
+      const finalPayable =
+        breakdown.finalPayableAmount != null
+          ? Number(breakdown.finalPayableAmount)
+          : Number(sourceMetadata.totalAfterCoupon);
+      if (Number.isFinite(finalPayable)) {
+        order.total = finalPayable;
+      }
+      if (Number.isFinite(Number(breakdown.gst))) {
+        order.gst = Number(breakdown.gst);
+      }
+      if (Number.isFinite(Number(breakdown.taskAmount))) {
+        order.subtotal = Number(breakdown.taskAmount);
+      }
+    }
     if (paymentIsCaptured) {
       order.paidAt = order.paidAt || new Date();
+      if (['awaiting_payment', 'draft', 'payment_processing'].includes(order.status)) {
+        order.status = tasks.every((task) => Boolean(task.assigneeUid))
+          ? 'assigned'
+          : 'assigning';
+      }
     } else {
       order.paidAt = undefined;
       order.status = 'awaiting_payment';
@@ -3724,7 +4044,11 @@ export class BookingService {
 
     await Task.updateMany(
       { bookingOrderId: order.orderId, operationsCreated: true },
-      { $set: { operationsPaymentStatus: paymentIsCaptured ? 'paid' : 'pending' } },
+      {
+        $set: {
+          operationsPaymentStatus: paymentIsCaptured ? 'paid' : 'pending',
+        },
+      },
     );
 
     if (primaryTask.assigneeUid) {
@@ -4587,6 +4911,7 @@ export class BookingService {
     escrowId: string;
     razorpayOrderId: string;
     taskId: string;
+    razorpayPaymentId?: string;
   }) {
     const order = await BookingOrder.findOne({ orderId: params.bookingOrderId });
     if (!order) {
@@ -4614,6 +4939,18 @@ export class BookingService {
       }
       if (!order.razorpayOrderId && params.razorpayOrderId) {
         order.razorpayOrderId = params.razorpayOrderId;
+        changed = true;
+      }
+      if (params.razorpayPaymentId && order.razorpayPaymentId !== params.razorpayPaymentId) {
+        order.razorpayPaymentId = params.razorpayPaymentId;
+        changed = true;
+      }
+      if (order.paymentStatus !== 'captured') {
+        order.paymentStatus = 'captured';
+        changed = true;
+      }
+      if (order.escrowStatus !== 'held') {
+        order.escrowStatus = 'held';
         changed = true;
       }
       if (!order.paidAt) {
@@ -4703,6 +5040,11 @@ export class BookingService {
     // (My Orders lists Tasks, not BookingOrders).
     order.paymentEscrowId = params.escrowId;
     order.razorpayOrderId = params.razorpayOrderId;
+    if (params.razorpayPaymentId) {
+      order.razorpayPaymentId = params.razorpayPaymentId;
+    }
+    order.paymentStatus = 'captured';
+    order.escrowStatus = 'held';
     order.paidAt = new Date();
     order.status = 'payment_processing';
     await order.save();
@@ -5346,7 +5688,9 @@ export class BookingService {
       throw new BadRequestError('This service can no longer be cancelled');
     }
 
-    const categoryContext = await BookingService.getCategoryCancellationContext(items, item);
+    const categoryContext = item.packageGroupId
+      ? null
+      : await BookingService.getCategoryCancellationContext(items, item);
     return {
       requiresCategoryCancellationConfirmation:
         categoryContext?.requiresConfirmation ?? false,
@@ -5400,7 +5744,7 @@ export class BookingService {
       throw new BadRequestError('This service can no longer be cancelled');
     }
 
-    if (!skipCategoryMinimumCheck) {
+    if (!skipCategoryMinimumCheck && !item.packageGroupId) {
       const categoryContext = await BookingService.getCategoryCancellationContext(items, item);
       if (
         categoryContext?.requiresConfirmation &&

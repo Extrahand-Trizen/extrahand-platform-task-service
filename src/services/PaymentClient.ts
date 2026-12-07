@@ -471,6 +471,10 @@ export class PaymentClient {
     posterUid: string;
     taskId: string;
     linkedByAdminId: string;
+    expectedAmountInPaise?: number;
+    couponApplied?: boolean;
+    allowVerifiedSourceAssociation?: boolean;
+    allowOrphanedCapturedPayment?: boolean;
     replaceDestinationEscrowId?: string;
     destinationTaskIds?: string[];
     expectedCurrentBookingOrderId?: string | null;
@@ -494,6 +498,10 @@ export class PaymentClient {
           posterUid: params.posterUid,
           taskId: params.taskId,
           linkedByAdminId: params.linkedByAdminId,
+          expectedAmountInPaise: params.expectedAmountInPaise,
+          couponApplied: params.couponApplied,
+          allowVerifiedSourceAssociation: params.allowVerifiedSourceAssociation,
+          allowOrphanedCapturedPayment: params.allowOrphanedCapturedPayment,
           replaceDestinationEscrowId: params.replaceDestinationEscrowId,
           destinationTaskIds: params.destinationTaskIds,
           expectedCurrentBookingOrderId: params.expectedCurrentBookingOrderId,
@@ -685,6 +693,42 @@ export class PaymentClient {
         error: error instanceof Error ? error.message : String(error),
       });
       return null;
+    }
+  }
+
+  static async getEscrowByRazorpayPaymentId(
+    paymentId: string,
+    posterUid: string,
+  ): Promise<any | null> {
+    try {
+      if (!this.baseURL || !this.serviceAuthToken) {
+        this.initialize();
+      }
+
+      const response = await axios.get(
+        `${this.baseURL}/api/v1/escrow/payment/${encodeURIComponent(paymentId)}`,
+        {
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Service-Auth': this.serviceAuthToken,
+            'X-Service-Name': 'task-service',
+            'X-User-Id': posterUid,
+          },
+          timeout: 10000,
+        },
+      );
+      return response.data.success ? response.data.escrow || null : null;
+    } catch (error) {
+      if (axios.isAxiosError(error) && error.response?.status === 404) {
+        return null;
+      }
+      logger.warn('Failed to get escrow by Razorpay payment id', {
+        paymentId,
+        error: error instanceof Error ? error.message : String(error),
+      });
+      throw error instanceof Error
+        ? error
+        : new Error('Failed to load escrow by Razorpay payment ID');
     }
   }
 

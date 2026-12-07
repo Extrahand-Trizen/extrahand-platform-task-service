@@ -19,6 +19,30 @@ export function locationAdjustedUnitPrice(params: {
   return Math.round((params.clientUnitPrice * params.locationPrice) / params.globalPrice);
 }
 
+export function allocatePackageVisitPrice(
+  packagePrice: number,
+  visitCount: number,
+  visitNumber: number,
+): number {
+  if (
+    !Number.isFinite(packagePrice) ||
+    packagePrice < 0 ||
+    !Number.isInteger(visitCount) ||
+    visitCount < 1 ||
+    visitCount > 20 ||
+    !Number.isInteger(visitNumber) ||
+    visitNumber < 1 ||
+    visitNumber > visitCount
+  ) {
+    throw new RangeError('Invalid package visit price allocation');
+  }
+  if (visitCount === 1) return Math.round(packagePrice * 100) / 100;
+  const regularVisitPrice = Math.round((packagePrice / visitCount) * 100) / 100;
+  return visitNumber === visitCount
+    ? Math.round((packagePrice - regularVisitPrice * (visitCount - 1)) * 100) / 100
+    : regularVisitPrice;
+}
+
 export function getSkuOfferPrice(sku: SkuPriceFields): number {
   const base = Math.max(0, Number(sku.basePrice || 0));
   const configuredOffer = Number(sku.offerPrice || 0);

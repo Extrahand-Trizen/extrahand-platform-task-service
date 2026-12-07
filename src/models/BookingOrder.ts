@@ -59,6 +59,9 @@ export interface IBookingOrder extends Document {
   total: number;
   paymentEscrowId?: string;
   razorpayOrderId?: string;
+  razorpayPaymentId?: string;
+  paymentStatus?: string | null;
+  escrowStatus?: string | null;
   paidAt?: Date;
   cancelledAt?: Date;
   cancellationReason?: string;
@@ -167,6 +170,9 @@ const BookingOrderSchema = new Schema<IBookingOrder>(
     total: { type: Number, required: true, min: 0 },
     paymentEscrowId: String,
     razorpayOrderId: String,
+    razorpayPaymentId: { type: String, trim: true },
+    paymentStatus: { type: String, trim: true },
+    escrowStatus: { type: String, trim: true },
     paidAt: Date,
     cancelledAt: Date,
     cancellationReason: String,

@@ -88,6 +88,12 @@ export const bookNowSkuFaqItemSchema = z.object({
   answer: nonEmptyString,
 });
 
+const bookNowPackageConfigSchema = z.object({
+  visitCount: z.number().int().min(1).max(20),
+  validityDays: z.number().int().min(1).max(365),
+  cancellationPolicyText: z.string().trim().max(1000),
+});
+
 export const upsertSkuContentSchema = z.object({
   categorySlug: nonEmptyString,
   skuSlug: nonEmptyString,
@@ -103,6 +109,7 @@ export const upsertSkuContentSchema = z.object({
   sortOrder: z.number().optional(),
   isFeaturedOnHome: z.boolean().optional(),
   featuredSortOrder: z.number().int().optional(),
+  packageConfig: bookNowPackageConfigSchema.optional(),
   isActive: z.boolean().optional(),
 });
 
@@ -122,6 +129,7 @@ export const patchSkuContentSchema = z
     sortOrder: z.number().optional(),
     isFeaturedOnHome: z.boolean().optional(),
     featuredSortOrder: z.number().int().optional(),
+    packageConfig: bookNowPackageConfigSchema.optional(),
     isActive: z.boolean().optional(),
   })
   .refine((value) => Object.keys(value).length > 0, {
