@@ -328,7 +328,7 @@ function getPartnerLocationCity(profile: Record<string, unknown>): string {
 
 function partnerLocationMatchesTaskCity(
   profile: Record<string, unknown>,
-  task: ITask,
+  task: Pick<ITask, 'location'>,
 ): boolean {
   const partnerCity = normalizeArea(getPartnerLocationCity(profile));
   const taskCity = normalizeArea(String(task.location?.city || '').trim());
@@ -474,7 +474,9 @@ function checkTimingMatch(workShifts: string[], task: ITask): boolean {
   return false;
 }
 
-export function buildOrderedWorkAreasForDispatch(task: ITask): Array<{ area: string; distKm: number }> {
+export function buildOrderedWorkAreasForDispatch(
+  task: Pick<ITask, 'location'>,
+): Array<{ area: string; distKm: number }> {
   const taskCoords =
     Array.isArray(task.location?.coordinates) && task.location.coordinates.length === 2
       ? { lng: task.location.coordinates[0], lat: task.location.coordinates[1] }
@@ -547,7 +549,10 @@ function partnerMatchesWorkArea(workAreas: string[], areaKey: string): boolean {
   return workAreas.some((area) => normalizeArea(area) === areaKey);
 }
 
-export function getPartnerBookNowOfferAreas(task: ITask, partnerUid: string): string[] {
+export function getPartnerBookNowOfferAreas(
+  task: Pick<ITask, 'dispatchLogs'>,
+  partnerUid: string,
+): string[] {
   return (task.dispatchLogs || [])
     .filter((dispatchArea) =>
       dispatchArea.candidates.some(
@@ -560,7 +565,7 @@ export function getPartnerBookNowOfferAreas(task: ITask, partnerUid: string): st
 
 export function partnerMatchesBookNowTaskWorkArea(
   profile: Record<string, unknown>,
-  task: ITask,
+  task: Pick<ITask, 'location' | 'dispatchLogs'>,
   partnerUid?: string,
 ): boolean {
   const partnerProfile = (profile.partnerProfile as Record<string, unknown>) || {};
@@ -580,6 +585,23 @@ export function partnerMatchesBookNowTaskWorkArea(
     );
   }
 
+  const matchesSelectedWorkArea =
+    workAreas.length > 0 &&
+    buildOrderedWorkAreasForDispatch(task).some(({ area }) =>
+      partnerMatchesWorkArea(workAreas, normalizeArea(area)),
+    );
+  return matchesSelectedWorkArea || partnerLocationMatchesTaskCity(profile, task);
+}
+
+export function partnerMatchesTaskCurrentServiceArea(
+  profile: Record<string, unknown>,
+  task: Pick<ITask, 'location'>,
+): boolean {
+  const partnerProfile = (profile.partnerProfile as Record<string, unknown>) || {};
+  const workAreas = getPartnerWorkAreaValues(
+    partnerProfile.workAreas,
+    profile.helperWorkAreas,
+  );
   const matchesSelectedWorkArea =
     workAreas.length > 0 &&
     buildOrderedWorkAreasForDispatch(task).some(({ area }) =>

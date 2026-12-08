@@ -79,6 +79,13 @@ router.get(
   asyncHandler(PartnerBookNowController.getMyLeads as any),
 );
 
+router.post(
+  '/service-area-change-preview',
+  serviceAuthMiddleware,
+  authMiddleware,
+  asyncHandler(PartnerBookNowController.previewPartnerServiceAreaChange as any),
+);
+
 // PATCH /api/v1/book-now/tasks/:id/status
 // Partner updates the status of their active Book Now task.
 // Body: { status: 'started' | 'in_progress' | 'review' | 'completed' }

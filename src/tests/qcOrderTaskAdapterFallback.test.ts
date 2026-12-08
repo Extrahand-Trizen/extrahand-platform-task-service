@@ -1,5 +1,8 @@
 import assert from 'node:assert/strict';
-import { readQcOrdersWithPrimaryFallback } from '../utils/qcOrderTaskAdapter';
+import {
+  canNotifyQcPartnerWithCityFallback,
+  readQcOrdersWithPrimaryFallback,
+} from '../utils/qcOrderTaskAdapter';
 
 async function run(): Promise<void> {
   const qcOrders = [{ id: 'qc-order' }];
@@ -57,6 +60,25 @@ async function run(): Promise<void> {
   );
   assert.equal(unavailableResult, null);
   assert.equal(primaryFailures, 1);
+  assert.equal(
+    canNotifyQcPartnerWithCityFallback(null, 'Hyderabad', ' Hyderabad ', [
+      'Partner GPS coordinates are missing or invalid',
+    ]),
+    true,
+  );
+  assert.equal(
+    canNotifyQcPartnerWithCityFallback(null, 'Hyderabad', 'Hyderabad', [
+      'Shop coordinates are missing or invalid',
+      'Quick Commerce toggle is OFF',
+    ]),
+    false,
+  );
+  assert.equal(
+    canNotifyQcPartnerWithCityFallback(3.1, 'Hyderabad', 'Hyderabad', [
+      'Partner is 3.1 km from the shop; maximum radius is 3 km',
+    ]),
+    false,
+  );
   console.log('QC partner-order fallback tests passed');
 }
 

@@ -1,4 +1,4 @@
-import { Response } from 'express';
+import { Request, Response } from 'express';
 import mongoose from 'mongoose';
 import Task, { ITask } from '../models/Task';
 import { AuthenticatedRequest } from '../types';
@@ -13,6 +13,7 @@ import {
   normalizeQcOrderToTask,
   findQcOrdersForPartner,
   availableQcOrderFilter,
+  isQcOrderWithinAvailableRadiusOrSameCity,
   qcFulfillmentStatusAfterPartnerAcceptance,
 } from '../utils/qcOrderTaskAdapter';
 import { QcDatabase } from '../config/qcDatabase';
@@ -31,6 +32,7 @@ import {
   getPartnerBookNowOfferAreas,
   isBookNowOfferBeforeScheduledStart,
   partnerMatchesBookNowTaskWorkArea,
+  partnerMatchesTaskCurrentServiceArea,
 } from '../services/BookNowAutoAssignService';
 import { isDeliveryPartner } from '../services/QcOrderAutoAssignService';
 import { undispatchedBookNowOfferFilter } from '../utils/bookNowOfferState';
@@ -39,13 +41,29 @@ import {
   partnerOfferTaskMongoFilter,
 } from '../utils/partnerOfferTasks';
 import { hasPartnerJourneyStarted } from '../utils/partnerCancellationPolicy';
+import { shouldUnassignForServiceAreaChange } from '../utils/partnerServiceAreaReconciliation';
 import { emitTaskStatusChanged } from '../socket/socketHandlers';
 import { invalidatePartnerLocationSubject } from '../services/PartnerLocationService';
+import { AssignmentService } from '../services/AssignmentService';
 
 const requesterProfileKey = (id: unknown): string =>
   id instanceof mongoose.Types.ObjectId
     ? `objectId:${id.toHexString()}`
     : `${typeof id}:${String(id)}`;
+
+function hasValidQcCoordinates(latitude?: number, longitude?: number): boolean {
+  return (
+    latitude !== undefined &&
+    longitude !== undefined &&
+    Number.isFinite(latitude) &&
+    Number.isFinite(longitude) &&
+    latitude >= -90 &&
+    latitude <= 90 &&
+    longitude >= -180 &&
+    longitude <= 180 &&
+    (latitude !== 0 || longitude !== 0)
+  );
+}
 
 /**
  * Server-side visibility guard for the Book Now partner feed.
@@ -62,6 +80,124 @@ const requesterProfileKey = (id: unknown): string =>
  */
 
 export class PartnerBookNowController {
+  /**
+   * POST /api/v1/book-now/internal/partner-service-area-changed
+   * Unassigns only assigned partner-offer work that no longer matches the
+   * partner's current work areas or profile location.
+   */
+  static async reconcilePartnerServiceArea(req: Request, res: Response): Promise<void> {
+    const uid = String(req.body?.uid || '').trim();
+    if (!uid) throw new BadRequestError('Partner UID required');
+
+    const Profile = mongoose.connection.collection('profiles');
+    const partnerProfile = await Profile.findOne({ uid });
+    if (!partnerProfile) throw new NotFoundError('Partner profile not found');
+
+    const partnerProfileId = partnerProfile._id as mongoose.Types.ObjectId;
+    const tasks = await Task.find({
+      $and: [
+        partnerOfferTaskMongoFilter(),
+        { status: 'assigned' },
+        {
+          $or: [
+            { partnerUid: uid },
+            { assigneeUid: uid },
+            { partnerId: partnerProfileId },
+            { assigneeId: partnerProfileId },
+          ],
+        },
+      ],
+    }).lean();
+
+    let unassignedCount = 0;
+    for (const task of tasks) {
+      const matchesCurrentServiceArea = partnerMatchesTaskCurrentServiceArea(
+        partnerProfile as Record<string, unknown>,
+        task,
+      );
+      if (!shouldUnassignForServiceAreaChange(task, matchesCurrentServiceArea)) {
+        continue;
+      }
+
+      const result = await AssignmentService.unassignHelper({
+        taskId: String(task._id),
+        unassignedByUid: 'system:service-area-change',
+        onlyIfNotStarted: true,
+        expectedPartnerUid: uid,
+        expectedPartnerId: partnerProfileId,
+        reason: 'service_area_changed',
+      });
+      if (result.task) unassignedCount += 1;
+    }
+
+    logger.info('Reconciled partner work after service-area change', {
+      uid,
+      checkedCount: tasks.length,
+      unassignedCount,
+    });
+    ApiResponse.success(res, { checkedCount: tasks.length, unassignedCount });
+  }
+
+  /**
+   * POST /api/v1/book-now/service-area-change-preview
+   * Reports how many unstarted assigned jobs would be unassigned by a proposed
+   * service-area update without changing any task or profile data.
+   */
+  static async previewPartnerServiceAreaChange(
+    req: AuthenticatedRequest,
+    res: Response,
+  ): Promise<void> {
+    const uid = req.user?.uid || (req.headers['x-user-id'] as string | undefined);
+    if (!uid) throw new BadRequestError('Partner UID required');
+    if (!Array.isArray(req.body?.workAreas)) {
+      throw new BadRequestError('Work areas must be provided');
+    }
+
+    const Profile = mongoose.connection.collection('profiles');
+    const currentProfile = await Profile.findOne({ uid });
+    if (!currentProfile) throw new NotFoundError('Partner profile not found');
+
+    const proposedWorkAreas = req.body.workAreas.filter(
+      (area: unknown): area is string => typeof area === 'string' && area.trim().length > 0,
+    );
+    const proposedProfile = {
+      ...currentProfile,
+      helperWorkAreas: proposedWorkAreas,
+      partnerProfile: {
+        ...((currentProfile.partnerProfile || {}) as Record<string, unknown>),
+        workAreas: proposedWorkAreas,
+      },
+      ...(req.body.location ? { location: req.body.location } : {}),
+    };
+
+    const partnerProfileId = currentProfile._id as mongoose.Types.ObjectId;
+    const tasks = await Task.find({
+      $and: [
+        partnerOfferTaskMongoFilter(),
+        { status: 'assigned' },
+        {
+          $or: [
+            { partnerUid: uid },
+            { assigneeUid: uid },
+            { partnerId: partnerProfileId },
+            { assigneeId: partnerProfileId },
+          ],
+        },
+      ],
+    }).lean();
+    const affectedCount = tasks.filter((task) =>
+      shouldUnassignForServiceAreaChange(
+        task,
+        partnerMatchesTaskCurrentServiceArea(
+          proposedProfile as Record<string, unknown>,
+          task,
+        ),
+      ),
+    ).length;
+
+    ApiResponse.success(res, { affectedCount });
+  }
+
   /**
    * GET /api/v1/book-now/available-leads
    * Fetch open (unassigned) Book Now tasks for the authenticated partner.
@@ -369,7 +505,7 @@ export class PartnerBookNowController {
 
     // Fallback: resolve partner coordinates from live GPS location in profile if not passed in query
     if (
-      (partnerLat === undefined || partnerLng === undefined || isNaN(partnerLat) || isNaN(partnerLng)) &&
+      !hasValidQcCoordinates(partnerLat, partnerLng) &&
       partnerProfile
     ) {
       const liveLoc = (partnerProfile.location as { coordinates?: number[] } | undefined)?.coordinates
@@ -388,8 +524,15 @@ export class PartnerBookNowController {
       }
     }
 
-    // Live GPS coordinates are required to calculate proximity
-    if (partnerLat === undefined || partnerLng === undefined || isNaN(partnerLat) || isNaN(partnerLng)) {
+    const partnerCity = [
+      partnerProfile.location?.addressDetails?.city,
+      partnerProfile.location?.city,
+      partnerProfile.homeLocation?.addressDetails?.city,
+      partnerProfile.homeLocation?.city,
+    ].find((city) => typeof city === 'string' && city.trim());
+    const hasPartnerCoordinates = hasValidQcCoordinates(partnerLat, partnerLng);
+
+    if (!hasPartnerCoordinates && !partnerCity) {
       logger.info(`[PartnerBookNow] getAvailableQcOrders: no GPS location available for partner ${uid}`);
       ApiResponse.success(res, [], 'Available Quick Commerce orders retrieved');
       return;
@@ -444,15 +587,37 @@ export class PartnerBookNowController {
       let shopCategory = order.shopCategory || 'Quick Commerce';
 
       if (order.shopCoordinates && Array.isArray(order.shopCoordinates) && order.shopCoordinates.length === 2) {
-        shopCoords = [Number(order.shopCoordinates[0]), Number(order.shopCoordinates[1])];
+        const [longitude, latitude] = order.shopCoordinates.map(Number);
+        if (
+          Number.isFinite(longitude) &&
+          Number.isFinite(latitude) &&
+          longitude >= -180 &&
+          longitude <= 180 &&
+          latitude >= -90 &&
+          latitude <= 90 &&
+          (longitude !== 0 || latitude !== 0)
+        ) {
+          shopCoords = [longitude, latitude];
+        }
       }
 
       const sellerKey = order.sellerId ? String(order.sellerId) : null;
       const seller = sellerKey ? sellerCache.get(sellerKey) : null;
 
       if (seller) {
-        if (!shopCoords && seller.longitude && seller.latitude) {
-          shopCoords = [seller.longitude, seller.latitude];
+        const sellerLongitude = Number(seller.longitude);
+        const sellerLatitude = Number(seller.latitude);
+        if (
+          !shopCoords &&
+          Number.isFinite(sellerLongitude) &&
+          Number.isFinite(sellerLatitude) &&
+          sellerLongitude >= -180 &&
+          sellerLongitude <= 180 &&
+          sellerLatitude >= -90 &&
+          sellerLatitude <= 90 &&
+          (sellerLongitude !== 0 || sellerLatitude !== 0)
+        ) {
+          shopCoords = [sellerLongitude, sellerLatitude];
         }
         if (!shopName && seller.shopName) shopName = seller.shopName;
         if (!shopAddress) {
@@ -474,6 +639,7 @@ export class PartnerBookNowController {
       if (
         partnerLat !== undefined &&
         partnerLng !== undefined &&
+        hasPartnerCoordinates &&
         shopCoords &&
         shopCoords.length === 2 &&
         typeof shopCoords[0] === 'number' &&
@@ -483,8 +649,18 @@ export class PartnerBookNowController {
         distKm = haversineKm(shopLat, shopLng, partnerLat, partnerLng);
       }
 
-      // STRICT FILTER: "distance from shop to partner location should be at max 3km only if <=3 then it should show to then"
-      if (distKm === null || distKm > QC_AVAILABLE_ORDERS_MAX_DISTANCE_KM) {
+      const shopCity =
+        (typeof order.shopCity === 'string' && order.shopCity.trim()) ||
+        seller?.city;
+      const distanceUnavailable = distKm === null;
+      if (
+        !isQcOrderWithinAvailableRadiusOrSameCity(
+          distKm,
+          partnerCity,
+          shopCity,
+          QC_AVAILABLE_ORDERS_MAX_DISTANCE_KM,
+        )
+      ) {
         continue;
       }
 
@@ -557,7 +733,7 @@ export class PartnerBookNowController {
         shopToCustomerDistKm = haversineKm(shopCoords[1], shopCoords[0], customerCoords[1], customerCoords[0]);
       }
 
-      const partnerToShopKm = Number(distKm.toFixed(1));
+      const partnerToShopKm = distKm === null ? 0 : Number(distKm.toFixed(1));
       const shopToCustKm =
         shopToCustomerDistKm != null && shopToCustomerDistKm > 0
           ? Number(shopToCustomerDistKm.toFixed(1))
@@ -616,7 +792,7 @@ export class PartnerBookNowController {
         shopToCustomerDistKm: shopToCustKm,
         totalDistKm,
         estimatedMinutes,
-        distanceText: `${partnerToShopKm} km`,
+        distanceText: distanceUnavailable ? 'Distance unavailable' : `${partnerToShopKm} km`,
         scheduledDate: orderTimestamp,
         placedAt: orderTimestamp,
         scheduledDisplay,
@@ -624,6 +800,7 @@ export class PartnerBookNowController {
         isQCommerce: true,
         bookingSource: 'quick_commerce',
         createdAt: order.createdAt,
+        distanceUnavailable,
       });
     }
 

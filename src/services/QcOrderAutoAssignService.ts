@@ -10,6 +10,7 @@ import {
 import { NotificationClient } from './NotificationClient';
 import { InAppNotificationClient } from '../clients/InAppNotificationClient';
 import { AssignmentService } from './AssignmentService';
+import { canNotifyQcPartnerWithCityFallback, isSameQcCity } from '../utils/qcOrderTaskAdapter';
 
 // ─── Haversine Distance ──────────────────────────────────────────────────────
 
@@ -49,6 +50,7 @@ interface PartnerCandidate {
   profileId: string;
   name: string;
   distKm: number | null;
+  city?: string;
   phone?: string;
   rating?: number;
   category?: string;
@@ -105,6 +107,7 @@ export interface QcOrderShopInfo {
   sellerId?: string;
   shopName?: string;
   shopCoordinates?: [number, number]; // [longitude, latitude]
+  shopCity?: string;
   shopAddress?: string;
   deliveryFee?: number;
 }
@@ -311,7 +314,7 @@ export class QcOrderAutoAssignService {
         recipients: [partner.uid],
         entity: { type: 'task', id: order.orderId },
         title: 'New Quick Commerce Order Assigned!',
-        body: `${order.shopName || 'Quick Commerce'} delivery - Tap to view details`,
+        body: 'A Quick Commerce delivery is assigned to you. Tap to view details.',
         data: {
           orderId: order.orderId,
           orderNumber: order.orderNumber,
@@ -369,9 +372,41 @@ export class QcOrderAutoAssignService {
     return null;
   }
 
+  static async resolveShopCity(sellerId?: string, shopName?: string): Promise<string | null> {
+    if (!sellerId && !shopName) return null;
+
+    try {
+      const conn = await QcDatabase.getQcConnection();
+      const SellerOnboarding = conn.collection('selleronboardings');
+
+      let seller: any = null;
+      if (sellerId) {
+        const sId = String(sellerId);
+        const query = mongoose.Types.ObjectId.isValid(sId)
+          ? {
+              $or: [
+                { sellerId: new mongoose.Types.ObjectId(sId) },
+                { _id: new mongoose.Types.ObjectId(sId) },
+                { sellerId: sId },
+              ],
+            }
+          : { sellerId: sId };
+        seller = await SellerOnboarding.findOne(query);
+      }
+      if (!seller && shopName) {
+        seller = await SellerOnboarding.findOne({ shopName });
+      }
+
+      const city = seller?.city || seller?.addressDetails?.city;
+      return typeof city === 'string' && city.trim() ? city.trim() : null;
+    } catch (err) {
+      logger.debug('[QcOrderNotify] Could not resolve shop city:', err);
+      return null;
+    }
+  }
+
   /**
-   * Broadcast push and in-app notifications to all nearby partners (<= 3 km from shop)
-   * to whom the Quick Commerce order is currently showing.
+   * Broadcast push and in-app notifications to eligible partners who can see the order.
    */
   static async notifyNearbyPartners(order: QcOrderShopInfo): Promise<{
     success: boolean;
@@ -383,26 +418,45 @@ export class QcOrderAutoAssignService {
 
     try {
       let coords = order.shopCoordinates;
-      if (!coords || !Array.isArray(coords) || coords.length !== 2) {
+      let shopCoordinatePair = validCoordinatePair(coords);
+      if (!shopCoordinatePair || (shopCoordinatePair[0] === 0 && shopCoordinatePair[1] === 0)) {
         coords = (await QcOrderAutoAssignService.resolveShopCoordinates(order.sellerId, order.shopName)) ?? undefined;
+        shopCoordinatePair = validCoordinatePair(coords);
       }
 
-      const validShopCoordinates = validCoordinatePair(coords);
-      if (!validShopCoordinates) {
-        logger.info('[QcOrderNotify] No shop coordinates available, skipping notification', {
+      const validShopCoordinates =
+        shopCoordinatePair && (shopCoordinatePair[0] !== 0 || shopCoordinatePair[1] !== 0)
+          ? shopCoordinatePair
+          : null;
+      const shopCity = order.shopCity || (await QcOrderAutoAssignService.resolveShopCity(order.sellerId, order.shopName));
+      if (!validShopCoordinates && !shopCity) {
+        logger.info('[QcOrderNotify] No shop coordinates or city available, skipping notification', {
           orderId,
           orderNumber: order.orderNumber,
         });
-        return { success: false, notifiedCount: 0, candidateUids: [], reason: 'No shop coordinates available' };
+        return { success: false, notifiedCount: 0, candidateUids: [], reason: 'No shop coordinates or city available' };
       }
 
-      const [shopLng, shopLat] = validShopCoordinates;
+      const [shopLng, shopLat] = validShopCoordinates || [0, 0];
 
       const Profile = mongoose.connection.collection('profiles');
       const profiles = await Profile.find({
         $or: [
-          { 'partnerProfile.categories': { $in: ['delivery_logistics', 'delivery', 'quick_commerce_delivery'] } },
+          {
+            'partnerProfile.categories': {
+              $in: [
+                'delivery_logistics',
+                'delivery_and_logistics',
+                'delivery_pickup_services',
+                'delivery',
+                'quick_commerce_delivery',
+              ],
+            },
+          },
           { 'partnerProfile.skills.delivery_logistics': { $exists: true } },
+          { 'partnerProfile.skills.delivery_and_logistics': { $exists: true } },
+          { 'partnerProfile.skills.delivery_pickup_services': { $exists: true } },
+          { 'partnerProfile.skills.delivery': { $exists: true } },
           { roles: { $in: ['delivery', 'delivery_partner'] } },
           { role: { $in: ['delivery', 'delivery_partner'] } },
         ],
@@ -435,7 +489,7 @@ export class QcOrderAutoAssignService {
           (p.activeForQCommerce === true || pp.activeForQCommerce === true || pp.activeForQCommerceOrders === true);
         if (!isQcActive) continue;
 
-        // Use live GPS only; home coordinates do not establish current availability.
+        // Use the same saved/live coordinate fallbacks as the partner order feed.
         const partnerCoords = [
           p.currentLocation?.coordinates,
           p.liveLocation?.coordinates,
@@ -443,16 +497,34 @@ export class QcOrderAutoAssignService {
           pp.currentLocation?.coordinates,
           pp.liveLocation?.coordinates,
           pp.location?.coordinates,
+          p.homeLocation?.coordinates,
+          pp.homeLocation?.coordinates,
         ]
           .map(validCoordinatePair)
-          .find((coordinates): coordinates is [number, number] => coordinates !== null) || null;
-        if (!partnerCoords) continue;
+          .find(
+            (coordinates): coordinates is [number, number] =>
+              coordinates !== null && (coordinates[0] !== 0 || coordinates[1] !== 0),
+          ) || null;
+        const partnerCity = [
+          p.location?.addressDetails?.city,
+          p.location?.city,
+          p.homeLocation?.addressDetails?.city,
+          p.homeLocation?.city,
+          pp.location?.addressDetails?.city,
+          pp.location?.city,
+          pp.homeLocation?.addressDetails?.city,
+          pp.homeLocation?.city,
+        ].find((city) => typeof city === 'string' && city.trim());
 
-        const [partnerLng, partnerLat] = partnerCoords;
-
-        const calculatedDist = haversineKm(shopLat, shopLng, partnerLat, partnerLng);
-        if (calculatedDist > maxDistanceKm) continue;
-        const distKm = Number(calculatedDist.toFixed(1));
+        let distKm: number | null = null;
+        if (partnerCoords && validShopCoordinates) {
+          const [partnerLng, partnerLat] = partnerCoords;
+          const calculatedDist = haversineKm(shopLat, shopLng, partnerLat, partnerLng);
+          if (calculatedDist > maxDistanceKm) continue;
+          distKm = Number(calculatedDist.toFixed(1));
+        } else if (!isSameQcCity(partnerCity, shopCity)) {
+          continue;
+        }
 
         const partnerName = (p.name || p.fullName || `${p.first_name || ''} ${p.last_name || ''}`.trim() || 'Delivery Partner') as string;
         const partnerPhone = (p.phone || p.phone_number || p.phoneNumber || p.mobile) as string | undefined;
@@ -471,6 +543,7 @@ export class QcOrderAutoAssignService {
           profileId: String(p._id),
           name: partnerName,
           distKm,
+          city: typeof partnerCity === 'string' ? partnerCity : undefined,
           phone: partnerPhone,
           rating: dynamicRating,
         });
@@ -481,10 +554,10 @@ export class QcOrderAutoAssignService {
           orderId,
           orderNumber: order.orderNumber,
           shopName: order.shopName,
-          shopLat,
-          shopLng,
+          shopLat: validShopCoordinates ? shopLat : undefined,
+          shopLng: validShopCoordinates ? shopLng : undefined,
         });
-        return { success: true, notifiedCount: 0, candidateUids: [], reason: 'No eligible partners within 3.0 km' };
+        return { success: true, notifiedCount: 0, candidateUids: [], reason: 'No eligible partners within 3.0 km or matching city' };
       }
 
       const eligibilityResults = await Promise.all(
@@ -494,7 +567,15 @@ export class QcOrderAutoAssignService {
             partnerUid: candidate.uid,
             partnerProfileId: candidate.profileId,
           });
-          if (!eligibility.eligible) {
+          if (
+            !eligibility.eligible &&
+            !canNotifyQcPartnerWithCityFallback(
+              candidate.distKm,
+              candidate.city,
+              shopCity,
+              eligibility.reasons,
+            )
+          ) {
             logger.info('[QcOrderNotify] Skipping partner who is not assignable', {
               orderId,
               partnerProfileId: candidate.profileId,
@@ -520,7 +601,6 @@ export class QcOrderAutoAssignService {
 
       const eligibleCandidateUids = assignableCandidates.map((c) => c.uid);
       const title = 'New Quick Commerce Order Available!';
-      const shopName = order.shopName || 'Nearby Store';
 
       logger.info(`📢 [QcOrderNotify] Broadcasting notification to ${assignableCandidates.length} eligible partners for order #${order.orderNumber}: ${eligibleCandidateUids.join(', ')}`);
 
@@ -528,7 +608,7 @@ export class QcOrderAutoAssignService {
       const pushResults = await Promise.all(
         assignableCandidates.map(async (c) => {
           const distText = c.distKm != null ? `${c.distKm} km away` : 'nearby';
-          const body = `New order from ${shopName} (${distText}). Tap to apply now!`;
+          const body = `New Quick Commerce order available (${distText}). Tap to apply now!`;
 
           try {
             const sent = await NotificationClient.send({
@@ -565,7 +645,7 @@ export class QcOrderAutoAssignService {
         await InAppNotificationClient.sendBatch({
           userIds: eligibleCandidateUids,
           title,
-          body: `New Quick Commerce order available from ${shopName}. Tap to apply!`,
+          body: 'New Quick Commerce order available. Tap to apply!',
           type: 'info',
           category: 'recommendedTaskAlerts',
           data: {
@@ -696,7 +776,6 @@ export class QcOrderAutoAssignService {
     const partnerPhone = String(
       profile.phone || profile.phone_number || profile.phoneNumber || profile.mobile || '',
     );
-    const shopName = order.shopName || 'Nearby Store';
     const title = 'New Quick Commerce Order Available!';
     const distanceKm = typeof eligibility.checks.distanceKm === 'number'
       ? eligibility.checks.distanceKm
@@ -710,7 +789,7 @@ export class QcOrderAutoAssignService {
         recipients: [target.partnerUid],
         entity: { type: 'task', id: order.orderId },
         title,
-        body: `New order from ${shopName}${distanceKm == null ? '' : ` (${distanceKm.toFixed(1)} km away)`}. Tap to apply now!`,
+        body: `New Quick Commerce order available${distanceKm == null ? '' : ` (${distanceKm.toFixed(1)} km away)`}. Tap to apply now!`,
         data: {
           orderId: order.orderId,
           orderNumber: order.orderNumber,
@@ -734,7 +813,7 @@ export class QcOrderAutoAssignService {
       const inAppSent = await InAppNotificationClient.send({
         userId: target.partnerUid,
         title,
-        body: `New Quick Commerce order available from ${shopName}. Tap to apply!`,
+        body: 'New Quick Commerce order available. Tap to apply!',
         type: 'info',
         category: 'recommendedTaskAlerts',
         data: {

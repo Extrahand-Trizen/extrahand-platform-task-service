@@ -24,6 +24,7 @@ import { RecurringVisitController } from '../controllers/RecurringVisitControlle
 import { AssignmentController } from '../controllers/AssignmentController';
 import { CatalogController } from '../controllers/CatalogController';
 import { QcOrderAutoAssignController } from '../controllers/QcOrderAutoAssignController';
+import { PartnerBookNowController } from '../controllers/PartnerBookNowController';
 import { serviceAuthMiddleware } from '../middleware/serviceAuth';
 import { gatewayAuthMiddleware } from '../middleware/gatewayAuth';
 
@@ -95,6 +96,12 @@ router.post(
   '/qc/internal/auto-assign',
   serviceAuthMiddleware,
   asyncHandler(QcOrderAutoAssignController.autoAssign)
+);
+
+router.post(
+  '/book-now/internal/partner-service-area-changed',
+  serviceAuthMiddleware,
+  asyncHandler(PartnerBookNowController.reconcilePartnerServiceArea)
 );
 
 // Book Now area check — service auth only (customer uid via ?firebaseUid= from gateway)

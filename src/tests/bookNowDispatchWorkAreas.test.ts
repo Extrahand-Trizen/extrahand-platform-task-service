@@ -11,6 +11,7 @@ import {
   getPartnerWorkAreaValues,
   getPartnerBookNowOfferAreas,
   partnerMatchesBookNowTaskWorkArea,
+  partnerMatchesTaskCurrentServiceArea,
   isConfiguredOfferPartner,
   isApplicableAreaRuleForTask,
   isEligiblePartnerForBookNowTask,
@@ -259,6 +260,17 @@ assert.equal(
   partnerMatchesBookNowTaskWorkArea(warangalPartner, warangalDispatchedTask, 'partner-uid'),
   true,
   'A notification routed through the partner base city remains visible',
+);
+assert.equal(
+  partnerMatchesTaskCurrentServiceArea(
+    {
+      helperWorkAreas: ['Kareemabad'],
+      location: { addressDetails: { city: 'Hyderabad' } },
+    },
+    warangalDispatchedTask,
+  ),
+  true,
+  'An assigned task remains eligible when its actual area matches the partner’s current work areas',
 );
 assert.deepStrictEqual(
   getPartnerBookNowOfferAreas(warangalDispatchedTask, 'partner-uid'),

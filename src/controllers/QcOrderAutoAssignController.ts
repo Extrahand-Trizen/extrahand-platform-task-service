@@ -3,11 +3,11 @@ import { QcOrderAutoAssignService } from '../services/QcOrderAutoAssignService';
 
 export class QcOrderAutoAssignController {
   /**
-   * Service-to-service: notify nearby delivery partners (<= 3 km) that a new
-   * Quick Commerce order is available to claim.
+   * Service-to-service: notify eligible delivery partners who can see a new
+   * Quick Commerce order.
    */
   static async notifyAvailable(req: Request, res: Response): Promise<void> {
-    const { orderId, orderNumber, sellerId, shopName, shopCoordinates, shopAddress, deliveryFee } = req.body;
+    const { orderId, orderNumber, sellerId, shopName, shopCoordinates, shopCity, shopAddress, deliveryFee } = req.body;
 
     if (!orderId || !orderNumber) {
       res.status(400).json({ success: false, error: 'orderId and orderNumber are required' });
@@ -26,6 +26,7 @@ export class QcOrderAutoAssignController {
       sellerId,
       shopName,
       shopCoordinates: coordinates,
+      shopCity,
       shopAddress,
       deliveryFee,
     });
