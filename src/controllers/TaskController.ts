@@ -87,6 +87,81 @@ async function resolveBookNowVisibilityGuard(
 }
 
 export class TaskController {
+  static async getOperationsBookingDispatchPreview(
+    req: AuthenticatedRequest,
+    res: Response,
+  ): Promise<void> {
+    const serviceName =
+      req.headers['x-service-name'] || (req as any).serviceName;
+    if (serviceName !== 'main-admin-service') {
+      res.status(403).json({ success: false, error: 'Only the admin service can view this dispatch preview' });
+      return;
+    }
+
+    const preview = await BookNowAutoAssignService.getOperationsBookingDispatchPreview(
+      req.params.id,
+    );
+    ApiResponse.success(res, preview);
+  }
+
+  static async startOperationsBookingDispatch(
+    req: AuthenticatedRequest,
+    res: Response,
+  ): Promise<void> {
+    const serviceName =
+      req.headers['x-service-name'] || (req as any).serviceName;
+    if (serviceName !== 'main-admin-service') {
+      res.status(403).json({ success: false, error: 'Only the admin service can start this dispatch' });
+      return;
+    }
+
+    const preferredPartnerUids = req.body?.preferredPartnerUids;
+    const otherEligiblePartnerUids = req.body?.otherEligiblePartnerUids;
+    if (
+      !Array.isArray(preferredPartnerUids) ||
+      !preferredPartnerUids.every((uid: unknown) => typeof uid === 'string') ||
+      !Array.isArray(otherEligiblePartnerUids) ||
+      !otherEligiblePartnerUids.every((uid: unknown) => typeof uid === 'string')
+    ) {
+      throw new BadRequestError('Preferred and other eligible partner selections are required');
+    }
+
+    const result = await BookNowAutoAssignService.startOperationsBookingDispatch(
+      req.params.id,
+      { preferredPartnerUids, otherEligiblePartnerUids },
+    );
+    ApiResponse.success(res, result, 'Operations dispatch started');
+  }
+
+  static async updateOperationsBookingDispatchSelection(
+    req: AuthenticatedRequest,
+    res: Response,
+  ): Promise<void> {
+    const serviceName =
+      req.headers['x-service-name'] || (req as any).serviceName;
+    if (serviceName !== 'main-admin-service') {
+      res.status(403).json({ success: false, error: 'Only the admin service can update dispatch recipients' });
+      return;
+    }
+
+    const preferredPartnerUids = req.body?.preferredPartnerUids;
+    const otherEligiblePartnerUids = req.body?.otherEligiblePartnerUids;
+    if (
+      !Array.isArray(preferredPartnerUids) ||
+      !preferredPartnerUids.every((uid: unknown) => typeof uid === 'string') ||
+      !Array.isArray(otherEligiblePartnerUids) ||
+      !otherEligiblePartnerUids.every((uid: unknown) => typeof uid === 'string')
+    ) {
+      throw new BadRequestError('Preferred and other eligible partner selections are required');
+    }
+
+    const result = await BookNowAutoAssignService.updateOperationsBookingDispatchSelection(
+      req.params.id,
+      { preferredPartnerUids, otherEligiblePartnerUids },
+    );
+    ApiResponse.success(res, result, 'Dispatch recipients updated');
+  }
+
   static async notifyBookNowStageImmediately(
     req: AuthenticatedRequest,
     res: Response,

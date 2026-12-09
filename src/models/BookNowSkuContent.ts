@@ -8,6 +8,17 @@ export interface IBookNowSkuFaqItem {
 export interface IBookNowPackageConfig {
   visitCount: number;
   validityDays: number;
+  minimumGapDays?: number;
+  advanceBookingWindowDays?: number;
+  reschedulingCutoffHours?: number;
+  samePartnerPreference?: boolean;
+  expiryPolicyText?: string;
+  schedulingPlans?: Array<{
+    planId: 'weekdays_only' | 'all_days';
+    label: string;
+    allowedWeekdays: number[];
+    price: number;
+  }>;
   cancellationPolicyText: string;
 }
 
@@ -44,6 +55,20 @@ const BookNowPackageConfigSchema = new Schema<IBookNowPackageConfig>(
   {
     visitCount: { type: Number, required: true, min: 1, max: 20 },
     validityDays: { type: Number, required: true, min: 1, max: 365 },
+    minimumGapDays: { type: Number, min: 0, max: 365, default: 0 },
+    advanceBookingWindowDays: { type: Number, min: 1, max: 365, default: 60 },
+    reschedulingCutoffHours: { type: Number, min: 0, max: 720, default: 24 },
+    samePartnerPreference: { type: Boolean, default: false },
+    expiryPolicyText: { type: String, trim: true, maxlength: 1000, default: '' },
+    schedulingPlans: {
+      type: [{
+        planId: { type: String, enum: ['weekdays_only', 'all_days'], required: true },
+        label: { type: String, required: true, trim: true, maxlength: 100 },
+        allowedWeekdays: [{ type: Number, min: 0, max: 6 }],
+        price: { type: Number, required: true, min: 0.01 },
+      }],
+      default: undefined,
+    },
     cancellationPolicyText: { type: String, trim: true, maxlength: 1000, default: '' },
   },
   { _id: false },

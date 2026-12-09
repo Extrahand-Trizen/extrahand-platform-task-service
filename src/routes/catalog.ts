@@ -23,6 +23,7 @@ router.patch('/internal/services/:id/offer', asyncHandler(CatalogController.upda
 router.get('/internal/skus/content', asyncHandler(CatalogController.listSkuContent));
 router.post('/internal/skus/content', asyncHandler(CatalogController.upsertSkuContent));
 router.patch('/internal/skus/content/:id', asyncHandler(CatalogController.patchSkuContent));
+router.delete('/internal/skus/content/:id', asyncHandler(CatalogController.deleteSkuContent));
 router.get('/internal/home-promotions', asyncHandler(CatalogController.listCustomerHomePromotions));
 router.post('/internal/home-promotions', asyncHandler(CatalogController.createCustomerHomePromotion));
 router.patch('/internal/home-promotions/:id', asyncHandler(CatalogController.patchCustomerHomePromotion));

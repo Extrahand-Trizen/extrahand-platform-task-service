@@ -50,8 +50,8 @@ export const createCatalogServiceSchema = z
     pricingUnit: z.enum(['fixed', 'hourly']),
     partnerCategoryId: partnerCategoryIdSchema,
   })
-  .refine((value) => Boolean(value.categorySlug) !== Boolean(value.categoryName), {
-    message: 'Select an existing category or enter a new category name',
+  .refine((value) => Boolean(value.categorySlug || value.categoryName), {
+    message: 'Select an existing category or enter a category name',
     path: ['categoryName'],
   });
 
@@ -91,6 +91,30 @@ export const bookNowSkuFaqItemSchema = z.object({
 const bookNowPackageConfigSchema = z.object({
   visitCount: z.number().int().min(1).max(20),
   validityDays: z.number().int().min(1).max(365),
+  minimumGapDays: z.number().int().min(0).max(365).optional(),
+  advanceBookingWindowDays: z.number().int().min(1).max(365).optional(),
+  reschedulingCutoffHours: z.number().int().min(0).max(720).optional(),
+  samePartnerPreference: z.boolean().optional(),
+  expiryPolicyText: z.string().trim().max(1000).optional(),
+  schedulingPlans: z.array(z.object({
+    planId: z.enum(['weekdays_only', 'all_days']),
+    label: nonEmptyString.max(100),
+    allowedWeekdays: z.array(z.number().int().min(0).max(6)).min(1).max(7),
+    price: z.number().positive(),
+  }).strict()).length(2).optional().refine(
+    (plans) => !plans || (
+      new Set(plans.map((plan) => plan.planId)).size === 2 &&
+      plans.some((plan) =>
+        plan.planId === 'weekdays_only' &&
+        JSON.stringify([...plan.allowedWeekdays].sort()) === JSON.stringify([1, 2, 3, 4, 5]),
+      ) &&
+      plans.some((plan) =>
+        plan.planId === 'all_days' &&
+        JSON.stringify([...plan.allowedWeekdays].sort()) === JSON.stringify([0, 1, 2, 3, 4, 5, 6]),
+      )
+    ),
+    { message: 'Configure both the weekdays-only and all-days plans with their required days' },
+  ),
   cancellationPolicyText: z.string().trim().max(1000),
 });
 

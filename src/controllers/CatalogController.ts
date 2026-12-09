@@ -313,6 +313,11 @@ export class CatalogController {
     res.json({ success: true, data: content });
   }
 
+  static async deleteSkuContent(req: Request, res: Response): Promise<void> {
+    const data = await CatalogService.deleteSkuContent(req.params.id);
+    res.json({ success: true, data });
+  }
+
   static async listCustomerHomePromotions(req: Request, res: Response): Promise<void> {
     const includeInactive = req.path.startsWith('/internal/');
     const promotions = await CatalogService.listCustomerHomePromotions(includeInactive);

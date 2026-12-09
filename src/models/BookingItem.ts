@@ -1,4 +1,5 @@
 import mongoose, { Schema, Document, Model, Types } from 'mongoose';
+import { RescheduleHistoryEntrySchema, type IRescheduleHistoryEntry } from './rescheduleHistory';
 import type { BookingRefundFollowUpStatus } from './BookingOrder';
 
 export interface IBookingItem extends Document {
@@ -49,6 +50,22 @@ export interface IBookingItem extends Document {
   packageVisitNumber?: number;
   packageVisitCount?: number;
   packageAllowedWeekdays?: number[];
+  packageSchedulingPlanId?: 'weekdays_only' | 'all_days';
+  packageTermsAcceptance?: {
+    accepted: boolean;
+    version: string;
+    acceptedAt: Date;
+    terms: string[];
+  };
+  packageScheduleStatus?: 'pending' | 'scheduled' | 'completed';
+  packageMinimumGapDays?: number;
+  packageAdvanceBookingWindowDays?: number;
+  packageReschedulingCutoffHours?: number;
+  packageExpiresAt?: Date;
+  packageSamePartnerPreference?: boolean;
+  rescheduleCount?: number;
+  lastRescheduledAt?: Date;
+  rescheduleHistory?: IRescheduleHistoryEntry[];
   createdAt: Date;
   updatedAt: Date;
 }
@@ -123,6 +140,26 @@ const BookingItemSchema = new Schema<IBookingItem>(
     packageVisitNumber: { type: Number, min: 1, max: 20 },
     packageVisitCount: { type: Number, min: 2, max: 20 },
     packageAllowedWeekdays: [{ type: Number, min: 0, max: 6 }],
+    packageSchedulingPlanId: { type: String, enum: ['weekdays_only', 'all_days'] },
+    packageTermsAcceptance: {
+      accepted: Boolean,
+      version: { type: String, trim: true },
+      acceptedAt: Date,
+      terms: [{ type: String, trim: true }],
+    },
+    packageScheduleStatus: {
+      type: String,
+      enum: ['pending', 'scheduled', 'completed'],
+      index: true,
+    },
+    packageMinimumGapDays: { type: Number, min: 0, max: 365 },
+    packageAdvanceBookingWindowDays: { type: Number, min: 1, max: 365 },
+    packageReschedulingCutoffHours: { type: Number, min: 0, max: 720 },
+    packageExpiresAt: Date,
+    packageSamePartnerPreference: Boolean,
+    rescheduleCount: { type: Number, min: 0, default: 0 },
+    lastRescheduledAt: Date,
+    rescheduleHistory: { type: [RescheduleHistoryEntrySchema], default: [] },
   },
   { timestamps: true }
 );

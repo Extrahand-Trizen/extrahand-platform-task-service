@@ -21,11 +21,12 @@ import AssignmentManagementRules from '../models/AssignmentManagementRules';
 import { workShiftsCoverInterval } from '../utils/bookNowSlotAvailability';
 import { buildHourlyServiceAreaCandidates } from '../utils/hourlyHelperServiceArea';
 import { matchEligibleHourlyHelperArea } from './HourlyHelperAvailabilityService';
-import { BadRequestError, ForbiddenError } from '../errors/AppError';
+import { BadRequestError, ConflictError, ForbiddenError, NotFoundError } from '../errors/AppError';
 import {
   hasBookNowOfferStarted,
   undispatchedBookNowOfferFilter,
 } from '../utils/bookNowOfferState';
+import { applyTaskAreaToLocation } from '../utils/resolveTaskArea';
 import {
   isHourlyCleaningAssistTask,
   isHourlyPartnerOfferTask,
@@ -227,6 +228,20 @@ function normalizeArea(s: string): string {
   return String(s).toLowerCase().replace(/[-_\s]+/g, '');
 }
 
+function resolveTaskLocationForPartnerMatching(task: ITask): ITask {
+  if (!task.location) return task;
+  const location = applyTaskAreaToLocation({
+    ...task.location,
+    address: task.location.address || '',
+    city: task.location.city || '',
+    state: task.location.state || '',
+    pinCode: task.location.pinCode || '',
+    taskArea: task.location.taskArea || '',
+  });
+  if (location) task.location = location;
+  return task;
+}
+
 export function isApplicableAreaRuleForTask(
   task: ITask,
   rule: {
@@ -236,6 +251,7 @@ export function isApplicableAreaRuleForTask(
     active?: boolean;
   },
 ): boolean {
+  task = resolveTaskLocationForPartnerMatching(task);
   const taskAreas = Array.from(new Set([
     task.location?.taskArea,
     (task.location as any)?.locality,
@@ -279,6 +295,59 @@ export function getPartnerCategoryValues(
     values.push(...Object.keys(skills));
   }
   return values;
+}
+
+export interface OperationsDispatchSelection {
+  preferredPartnerUids: string[];
+  otherEligiblePartnerUids: string[];
+}
+
+function normalizeOperationsDispatchSelection(
+  selection: OperationsDispatchSelection,
+): OperationsDispatchSelection {
+  const normalizeUids = (value: unknown) => {
+    if (!Array.isArray(value) || value.some((uid) => typeof uid !== 'string' || !uid.trim())) {
+      throw new BadRequestError('Selected partner IDs must be non-empty strings');
+    }
+    return Array.from(new Set(value.map((uid) => uid.trim())));
+  };
+  const preferredPartnerUids = normalizeUids(selection?.preferredPartnerUids);
+  const otherEligiblePartnerUids = normalizeUids(selection?.otherEligiblePartnerUids);
+  const overlap = preferredPartnerUids.find((uid) => otherEligiblePartnerUids.includes(uid));
+  if (overlap) throw new BadRequestError('A partner cannot be selected in both groups');
+  if (!preferredPartnerUids.length && !otherEligiblePartnerUids.length) {
+    throw new BadRequestError('Select at least one eligible partner');
+  }
+  return { preferredPartnerUids, otherEligiblePartnerUids };
+}
+
+export function selectOperationsOfferTiers(
+  tiers: Record<OfferStage, EligiblePartner[]>,
+  selection: OperationsDispatchSelection,
+): Record<OfferStage, EligiblePartner[]> {
+  const preferredUids = new Set(selection.preferredPartnerUids);
+  const otherUids = new Set(selection.otherEligiblePartnerUids);
+  const eligiblePreferredUids = new Set(tiers.area_rule.map((partner) => partner.uid));
+  const eligibleOtherUids = new Set(tiers.all.map((partner) => partner.uid));
+  if (
+    selection.preferredPartnerUids.some((uid) => !eligiblePreferredUids.has(uid)) ||
+    selection.otherEligiblePartnerUids.some((uid) => !eligibleOtherUids.has(uid))
+  ) {
+    throw new BadRequestError('One or more selected partners are no longer eligible');
+  }
+  return {
+    ...tiers,
+    area_rule: tiers.area_rule.filter((partner) => preferredUids.has(partner.uid)),
+    all: tiers.all.filter((partner) => otherUids.has(partner.uid)),
+  };
+}
+
+export function filterUnnotifiedOfferRecipients(
+  recipients: EligiblePartner[],
+  previouslyNotifiedUids: string[],
+): EligiblePartner[] {
+  const previouslyNotified = new Set(previouslyNotifiedUids);
+  return recipients.filter((partner) => !previouslyNotified.has(partner.uid));
 }
 
 export function getPartnerWorkAreaValues(...sources: unknown[]): string[] {
@@ -475,6 +544,7 @@ function checkTimingMatch(workShifts: string[], task: ITask): boolean {
 }
 
 export function buildOrderedWorkAreasForDispatch(task: ITask): Array<{ area: string; distKm: number }> {
+  task = resolveTaskLocationForPartnerMatching(task);
   const taskCoords =
     Array.isArray(task.location?.coordinates) && task.location.coordinates.length === 2
       ? { lng: task.location.coordinates[0], lat: task.location.coordinates[1] }
@@ -879,6 +949,7 @@ export class BookNowAutoAssignService {
   }
 
   static async findEligiblePartners(task: ITask): Promise<EligiblePartner[]> {
+    task = resolveTaskLocationForPartnerMatching(task);
     const Profile = mongoose.connection.collection('profiles');
     const profiles = await Profile.find(
       {
@@ -1201,6 +1272,7 @@ export class BookNowAutoAssignService {
     tiers: Record<OfferStage, EligiblePartner[]>;
     configuredStageByUid: Map<string, OfferStage>;
   }> {
+    task = resolveTaskLocationForPartnerMatching(task);
     const eligibleByUid = new Map(eligiblePartners.map((partner) => [partner.uid, partner]));
     const areaRules = await BookNowAutoAssignService.findApplicableAreaRules(task);
     const configuredAreaPartners = areaRules
@@ -1471,6 +1543,7 @@ export class BookNowAutoAssignService {
     task: ITask,
     stage: OfferStage,
     recipientUids: string[],
+    notificationBatchId?: string,
   ): Promise<string[]> {
     if (!recipientUids.length) return [];
     recipientUids = await BookNowAutoAssignService.filterTeamPostedRecipientUids(
@@ -1485,7 +1558,7 @@ export class BookNowAutoAssignService {
         category: 'taskUpdates',
         recipients: recipientUids,
         entity: { type: 'task', id: String(task._id) },
-        eventId: `book_now_offer:${String(task._id)}:${stage}`,
+        eventId: `book_now_offer:${String(task._id)}:${stage}${notificationBatchId ? `:${notificationBatchId}` : ''}`,
         title: 'New work offer',
         body: `${task.title || 'A new work'} is available.`,
         skipWhatsApp: true,
@@ -1586,6 +1659,88 @@ export class BookNowAutoAssignService {
     );
   }
 
+  private static async stopOperationsDispatchAfterNotificationFailure(
+    taskId: mongoose.Types.ObjectId,
+    expectedStage: OfferStage,
+    expectedExpiresAt: Date | null,
+  ): Promise<boolean> {
+    const task = await Task.findById(taskId).lean() as ITask | null;
+    const offer = task?.assignmentOffer;
+    if (
+      !task ||
+      !offer ||
+      task.status !== 'open' ||
+      task.assigneeId ||
+      task.assigneeUid ||
+      task.partnerId ||
+      task.partnerUid ||
+      offer.stage !== expectedStage
+    ) {
+      return false;
+    }
+
+    const now = new Date();
+    const dispatchLogs = BookNowAutoAssignService.updateDispatchCandidateResponses(
+      task.dispatchLogs || [],
+      offer.recipientUids || [],
+      'closed',
+      now,
+    );
+    const dispatchProgress = BookNowAutoAssignService.buildDispatchProgress(
+      dispatchLogs,
+      task.dispatchProgress,
+      'closed',
+      now,
+    );
+    dispatchProgress.stages = dispatchProgress.stages.map((stage) => ({
+      ...stage,
+      status: stage.status === 'in_progress'
+        ? 'completed'
+        : stage.status === 'pending'
+          ? 'skipped'
+          : stage.status,
+      completedAt: stage.completedAt || now,
+    }));
+    dispatchProgress.supportEscalation.status = 'stopped';
+
+    const stopped = await Task.updateOne(
+      {
+        _id: taskId,
+        status: 'open',
+        assigneeId: null,
+        assigneeUid: null,
+        partnerId: null,
+        partnerUid: null,
+        'assignmentOffer.stage': expectedStage,
+        'assignmentOffer.expiresAt': expectedExpiresAt,
+      },
+      {
+        $set: {
+          assignmentStatus: 'pending',
+          assignmentOffer: {
+            stage: 'closed',
+            recipientUids: [],
+            notifiedPartnerUids: offer.notifiedPartnerUids || [],
+            rejectedPartnerUids: offer.rejectedPartnerUids || [],
+            notifiedAt: now,
+            expiresAt: null,
+          },
+          dispatchLogs,
+          dispatchProgress,
+          operationsDispatchStoppedAt: now,
+        },
+        $unset: { operationsDispatchStartedAt: '' },
+      },
+    );
+    if (stopped.modifiedCount) {
+      logger.warn('[BookNowAutoAssign] Stopped operations dispatch after notification failure', {
+        taskId: String(taskId),
+        stage: expectedStage,
+      });
+    }
+    return stopped.modifiedCount > 0;
+  }
+
   private static async installOfferStage(
     taskId: mongoose.Types.ObjectId,
     task: ITask,
@@ -1593,6 +1748,7 @@ export class BookNowAutoAssignService {
     recipients: EligiblePartner[],
     previouslyNotifiedUids: string[],
     rejectedPartnerUids: string[],
+    operationsSelection?: OperationsDispatchSelection,
     expectedStage?: OfferStage | 'closed',
     expectedExpiresAt?: Date | null,
     completedStageUids: string[] = [],
@@ -1600,6 +1756,7 @@ export class BookNowAutoAssignService {
     notificationRecipients?: EligiblePartner[],
     expiresAtOverride?: Date | null,
     preservedRecipientUids: string[] = [],
+    notificationBatchId?: string,
   ): Promise<boolean> {
     const now = new Date();
     const expiresAt = expiresAtOverride !== undefined
@@ -1703,6 +1860,12 @@ export class BookNowAutoAssignService {
           assignmentStatus: 'pending',
           dispatchLogs,
           dispatchProgress: updatedProgress,
+          ...(operationsSelection
+            ? {
+                operationsDispatchPreferredUids: operationsSelection.preferredPartnerUids,
+                operationsDispatchOtherUids: operationsSelection.otherEligiblePartnerUids,
+              }
+            : {}),
           assignmentOffer: {
             stage,
             recipientUids,
@@ -1716,19 +1879,55 @@ export class BookNowAutoAssignService {
       { new: true },
     );
     if (!updated) return false;
-    const deliveredUids = notificationRecipientUids.length
-      ? await BookNowAutoAssignService.sendOfferNotification(
-          task,
+    const isOperationsDispatch = Boolean(operationsSelection || task.operationsDispatchStartedAt);
+    let deliveredUids: string[] = [];
+    try {
+      deliveredUids = notificationRecipientUids.length
+        ? await BookNowAutoAssignService.sendOfferNotification(
+            task,
+            stage,
+            notificationRecipientUids,
+            notificationBatchId,
+          )
+        : [];
+    } catch (error) {
+      if (isOperationsDispatch) {
+        logger.error('[BookNowAutoAssign] Operations offer notification failed', {
+          taskId: String(taskId),
           stage,
-          notificationRecipientUids,
-        )
-      : [];
+          message: error instanceof Error ? error.message : String(error),
+        });
+        if (
+          await BookNowAutoAssignService.stopOperationsDispatchAfterNotificationFailure(
+            taskId,
+            stage,
+            expiresAt,
+          )
+        ) {
+          return false;
+        }
+      }
+      throw error;
+    }
     if (deliveredUids.length) {
       await BookNowAutoAssignService.recordOfferNotifications(
         taskId,
         deliveredUids,
         now,
       );
+    }
+    const confirmedUids = new Set([...notifiedPartnerUids, ...deliveredUids]);
+    const unconfirmedRecipientUids = recipientUids.filter((uid) => !confirmedUids.has(uid));
+    if (
+      isOperationsDispatch &&
+      (!recipientUids.length || unconfirmedRecipientUids.length > 0) &&
+      await BookNowAutoAssignService.stopOperationsDispatchAfterNotificationFailure(
+        taskId,
+        stage,
+        expiresAt,
+      )
+    ) {
+      return false;
     }
     const failedRecipientCount = notificationRecipientUids.length - deliveredUids.length;
     if (failedRecipientCount > 0) {
@@ -1756,10 +1955,22 @@ export class BookNowAutoAssignService {
   private static async startOfferFlow(
     task: ITask,
     preferredPartnerUid?: string,
+    operationsSelection?: OperationsDispatchSelection,
   ): Promise<AutoAssignResult> {
     const taskId = new mongoose.Types.ObjectId(String(task._id));
-    const existing = await Task.findById(taskId).select('assignmentOffer status').lean();
-    if (existing?.assignmentOffer && hasBookNowOfferStarted(existing.assignmentOffer)) {
+    const existing = await Task.findById(taskId)
+      .select('assignmentOffer status operationsDispatchStoppedAt')
+      .lean();
+    const restartingStoppedOperationsDispatch = Boolean(
+      operationsSelection &&
+      existing?.operationsDispatchStoppedAt &&
+      existing.assignmentOffer?.stage === 'closed',
+    );
+    if (
+      existing?.assignmentOffer &&
+      hasBookNowOfferStarted(existing.assignmentOffer) &&
+      !restartingStoppedOperationsDispatch
+    ) {
       if (existing.assignmentOffer.stage === 'closed') {
         return {
           assigned: false,
@@ -1782,12 +1993,37 @@ export class BookNowAutoAssignService {
       ),
       BookNowAutoAssignService.getTaskPostedExcludedPhones(),
     ]);
+    const tiers = operationsSelection
+      ? selectOperationsOfferTiers(tierResolution.tiers, operationsSelection)
+      : tierResolution.tiers;
+    const previouslyNotifiedUids = restartingStoppedOperationsDispatch
+      ? Array.from(new Set([
+          ...(task.assignmentOffer?.notifiedPartnerUids || []),
+          ...(task.dispatchLogs || []).flatMap((area) =>
+            area.candidates
+              .filter((candidate) => candidate.notifiedAt)
+              .map((candidate) => candidate.partnerUid)
+              .filter((uid): uid is string => Boolean(uid)),
+          ),
+        ]))
+      : [];
+    const rejectedPartnerUids = restartingStoppedOperationsDispatch
+      ? task.assignmentOffer?.rejectedPartnerUids || []
+      : [];
+    if (
+      operationsSelection &&
+      operationsSelection.preferredPartnerUids
+        .concat(operationsSelection.otherEligiblePartnerUids)
+        .some((uid) => rejectedPartnerUids.includes(uid))
+    ) {
+      throw new BadRequestError('A partner who declined this task cannot be selected again');
+    }
     const baseDispatchLogs = BookNowAutoAssignService.mergeEligiblePartnersIntoDispatchLog(
       task,
       task.dispatchLogs || [],
       eligiblePartners,
     );
-    const { tiers, configuredStageByUid } = tierResolution;
+    const { configuredStageByUid } = tierResolution;
     const dispatchLogs = BookNowAutoAssignService.tagDispatchStages(
       baseDispatchLogs,
       tiers,
@@ -1822,16 +2058,46 @@ export class BookNowAutoAssignService {
 
     if (firstStage) {
       const recipients = tiers[firstStage];
+      const notificationRecipients = restartingStoppedOperationsDispatch
+        ? filterUnnotifiedOfferRecipients(recipients, previouslyNotifiedUids)
+        : undefined;
       const installed = await BookNowAutoAssignService.installOfferStage(
         taskId,
         taskWithDispatch,
         firstStage,
         recipients,
+        previouslyNotifiedUids,
+        rejectedPartnerUids,
+        operationsSelection,
+        restartingStoppedOperationsDispatch ? 'closed' : undefined,
+        restartingStoppedOperationsDispatch ? null : undefined,
         [],
+        'closed',
+        notificationRecipients,
+        undefined,
         [],
+        restartingStoppedOperationsDispatch
+          ? `manual_restart_${Date.now()}`
+          : undefined,
       );
       if (!installed) {
-        const latest = await Task.findById(taskId).select('status assignmentOffer').lean();
+        const latest = await Task.findById(taskId)
+          .select('status assignmentOffer operationsDispatchStoppedAt')
+          .lean();
+        if (latest?.operationsDispatchStoppedAt) {
+          return {
+            assigned: false,
+            reason: 'Notification delivery failed and dispatch was stopped. Review recipients and retry dispatch.',
+            dispatchLogs,
+          };
+        }
+        if (latest?.assignmentOffer?.stage === 'closed') {
+          return {
+            assigned: false,
+            reason: 'Dispatch closed before offers could be sent',
+            dispatchLogs,
+          };
+        }
         if (hasBookNowOfferStarted(latest?.assignmentOffer)) {
           return { assigned: false, offered: true, dispatchLogs };
         }
@@ -2044,6 +2310,12 @@ export class BookNowAutoAssignService {
     task: ITask,
     preferredPartnerUid?: string,
   ): Promise<AutoAssignResult> {
+    if (task.operationsCreated) {
+      return {
+        assigned: false,
+        reason: 'Operations-created work uses a read-only dispatch preview',
+      };
+    }
     if (!isPartnerOfferTask(task)) {
       return { assigned: false, reason: 'Partner offer dispatch is only for Book Now or Hourly work' };
     }
@@ -2058,6 +2330,392 @@ export class BookNowAutoAssignService {
     }
 
     return BookNowAutoAssignService.startOfferFlow(task, preferredPartnerUid);
+  }
+
+  static async startOperationsBookingDispatch(
+    taskIdValue: string,
+    selectionValue: OperationsDispatchSelection,
+  ): Promise<{ offered: boolean; reason?: string; notifiedCount?: number }> {
+    if (!mongoose.Types.ObjectId.isValid(taskIdValue)) {
+      throw new BadRequestError('A valid task is required');
+    }
+    const selection = normalizeOperationsDispatchSelection(selectionValue);
+    const taskId = new mongoose.Types.ObjectId(taskIdValue);
+    const task = await Task.findById(taskId).lean() as ITask | null;
+    if (!task) throw new NotFoundError('Task not found');
+    if (!task.operationsCreated || !isPartnerOfferTask(task)) {
+      throw new BadRequestError('Dispatch can only be started for operations Book Now tasks');
+    }
+    if (
+      task.status !== 'open' ||
+      task.assigneeId ||
+      task.assigneeUid ||
+      task.partnerId ||
+      task.partnerUid ||
+      !isBookNowOfferBeforeScheduledStart(task)
+    ) {
+      throw new BadRequestError('Dispatch requires open, unassigned work before its scheduled start');
+    }
+    if (task.operationsDispatchStartedAt) {
+      return { offered: true, reason: 'Dispatch has already been started' };
+    }
+    if (task.assignmentOffer?.stage === 'closed' && !task.operationsDispatchStoppedAt) {
+      throw new BadRequestError('Dispatch has already closed for this task');
+    }
+    if (task.operationsDispatchStoppedAt && task.assignmentOffer?.stage !== 'closed') {
+      throw new ConflictError('A dispatch retry is already being processed');
+    }
+
+    if (task.assignmentOffer?.stage && task.assignmentOffer.stage !== 'closed') {
+      if (
+        task.assignmentOffer.stage !== 'area_rule' ||
+        !task.assignmentOffer.expiresAt ||
+        task.assignmentOffer.expiresAt <= new Date()
+      ) {
+        throw new ConflictError('The current dispatch stage no longer allows recipient selection');
+      }
+      const updated = await BookNowAutoAssignService.updateOperationsBookingDispatchSelection(
+        taskIdValue,
+        selection,
+        true,
+      );
+      return {
+        offered: !updated.dispatchStopped,
+        notifiedCount: updated.notifiedCount,
+        reason: updated.dispatchStopped
+          ? 'Notification delivery failed and dispatch was stopped. Review recipients and retry dispatch.'
+          : updated.stage === 'all'
+            ? 'Selected other partners were notified immediately'
+            : 'Existing dispatch audience updated',
+      };
+    }
+
+    const result = await BookNowAutoAssignService.startOfferFlow(
+      resolveTaskLocationForPartnerMatching(task),
+      undefined,
+      selection,
+    );
+    if (result.offered) {
+      const startedAt = new Date();
+      const marked = await Task.updateOne(
+        {
+          _id: taskId,
+          operationsCreated: true,
+          operationsDispatchStartedAt: { $exists: false },
+        },
+        {
+          $set: {
+            operationsDispatchStartedAt: startedAt,
+          },
+          $unset: { operationsDispatchStoppedAt: '' },
+        },
+      );
+      if (!marked.matchedCount) {
+        const latest = await Task.findById(taskId)
+          .select('operationsDispatchStartedAt')
+          .lean();
+        if (latest?.operationsDispatchStartedAt) {
+          return { offered: true, reason: 'Dispatch has already been started' };
+        }
+        throw new ConflictError('Dispatch started, but its opt-in state could not be saved');
+      }
+    }
+    return {
+      offered: Boolean(result.offered),
+      notifiedCount: result.offered ? undefined : 0,
+      reason: result.reason,
+    };
+  }
+
+  static async updateOperationsBookingDispatchSelection(
+    taskIdValue: string,
+    selectionValue: OperationsDispatchSelection,
+    startingDispatch = false,
+  ): Promise<{
+    stage: 'area_rule' | 'all' | 'closed';
+    notifiedCount: number;
+    notificationAttemptedCount: number;
+    dispatchStopped: boolean;
+    preferredPartnerUids: string[];
+    otherEligiblePartnerUids: string[];
+  }> {
+    if (!mongoose.Types.ObjectId.isValid(taskIdValue)) {
+      throw new BadRequestError('A valid task is required');
+    }
+    const selection = normalizeOperationsDispatchSelection(selectionValue);
+    const taskId = new mongoose.Types.ObjectId(taskIdValue);
+    const task = await Task.findById(taskId).lean() as ITask | null;
+    const currentOffer = task?.assignmentOffer;
+    if (!task) throw new NotFoundError('Task not found');
+    if (!currentOffer) {
+      throw new ConflictError('There is no active dispatch audience to update');
+    }
+    if (!task.operationsCreated || !isPartnerOfferTask(task)) {
+      throw new BadRequestError('Recipient selection is only available for operations Book Now tasks');
+    }
+    const preferredStageActive =
+      currentOffer.stage === 'area_rule' &&
+      currentOffer.expiresAt != null &&
+      currentOffer.expiresAt > new Date();
+    const otherStageActive =
+      !startingDispatch &&
+      currentOffer.stage === 'all' &&
+      !currentOffer.expiresAt;
+    const editingOtherStage = otherStageActive;
+    if (
+      (!startingDispatch && !task.operationsDispatchStartedAt) ||
+      (startingDispatch && task.operationsDispatchStartedAt) ||
+      task.status !== 'open' ||
+      task.assigneeId ||
+      task.assigneeUid ||
+      task.partnerId ||
+      task.partnerUid ||
+      !isBookNowOfferBeforeScheduledStart(task) ||
+      (startingDispatch && !preferredStageActive) ||
+      (!startingDispatch && !preferredStageActive && !otherStageActive)
+    ) {
+      throw new ConflictError('Recipient selection is locked after dispatch closes or the scheduled start passes');
+    }
+    if (
+      editingOtherStage &&
+      (
+        selection.preferredPartnerUids.length !==
+          (task.operationsDispatchPreferredUids || []).length ||
+        selection.preferredPartnerUids.some(
+          (uid) => !(task.operationsDispatchPreferredUids || []).includes(uid),
+        )
+      )
+    ) {
+      throw new BadRequestError('Preferred recipients are locked after the preferred-partner stage ends');
+    }
+    if (editingOtherStage && selection.otherEligiblePartnerUids.length === 0) {
+      throw new BadRequestError('Select at least one other eligible partner while this stage is active');
+    }
+
+    const eligiblePartners = await BookNowAutoAssignService.findEligiblePartners(task);
+    const tierResolution = await BookNowAutoAssignService.resolveOfferTiers(task, eligiblePartners);
+    const selectedTiers = editingOtherStage
+      ? selectOperationsOfferTiers(tierResolution.tiers, {
+          preferredPartnerUids: [],
+          otherEligiblePartnerUids: selection.otherEligiblePartnerUids,
+        })
+      : selectOperationsOfferTiers(tierResolution.tiers, selection);
+    const rejectedUids = new Set(currentOffer.rejectedPartnerUids || []);
+    const activeSelectionUids = editingOtherStage
+      ? selection.otherEligiblePartnerUids
+      : [
+          ...selection.preferredPartnerUids,
+          ...selection.otherEligiblePartnerUids,
+        ];
+    if (
+      activeSelectionUids.some((uid) => rejectedUids.has(uid))
+    ) {
+      throw new BadRequestError('A partner who declined this task cannot be selected again');
+    }
+
+    const selectedPreferredUids = editingOtherStage
+      ? task.operationsDispatchPreferredUids || []
+      : await BookNowAutoAssignService.filterTeamPostedRecipientUids(
+          task,
+          selectedTiers.area_rule.map((partner) => partner.uid),
+          'area_rule',
+        );
+    const selectedOtherUids = await BookNowAutoAssignService.filterTeamPostedRecipientUids(
+      task,
+      selectedTiers.all.map((partner) => partner.uid),
+      'all',
+    );
+    const targetStage: 'area_rule' | 'all' | 'closed' = editingOtherStage
+      ? selectedOtherUids.length
+        ? 'all'
+        : 'closed'
+      : selectedPreferredUids.length
+        ? 'area_rule'
+        : selectedOtherUids.length
+          ? 'all'
+          : 'closed';
+    if (targetStage === 'closed') {
+      throw new BadRequestError('The selected partners are not available to receive offers');
+    }
+
+    const targetUids = targetStage === 'area_rule' ? selectedPreferredUids : selectedOtherUids;
+    const oldRecipientUids = currentOffer.recipientUids || [];
+    const removedUids = oldRecipientUids.filter((uid) => !targetUids.includes(uid));
+    const now = new Date();
+    const baseDispatchLogs = BookNowAutoAssignService.mergeEligiblePartnersIntoDispatchLog(
+      task,
+      task.dispatchLogs || [],
+      eligiblePartners,
+    );
+    let dispatchLogs = BookNowAutoAssignService.tagDispatchStages(
+      baseDispatchLogs,
+      selectedTiers,
+      tierResolution.configuredStageByUid,
+    );
+    dispatchLogs = BookNowAutoAssignService.updateDispatchCandidateResponses(
+      dispatchLogs,
+      removedUids,
+      'closed',
+      now,
+    );
+    dispatchLogs = BookNowAutoAssignService.updateDispatchCandidateResponses(
+      dispatchLogs,
+      targetUids,
+      'pending',
+      now,
+    );
+
+    const nextStage = targetStage === 'all' ? 'all' : 'area_rule';
+    const dispatchProgress = BookNowAutoAssignService.buildDispatchProgress(
+      dispatchLogs,
+      task.dispatchProgress,
+      nextStage,
+      now,
+      targetStage === 'area_rule' ? currentOffer.expiresAt || undefined : undefined,
+    );
+    dispatchProgress.startedAt = task.dispatchProgress?.startedAt || now;
+    if (targetStage === 'area_rule') {
+      const previousPreferredProgress = task.dispatchProgress?.stages.find(
+        (stage) => stage.stage === 'area_rule',
+      );
+      dispatchProgress.stages = dispatchProgress.stages.map((stage) =>
+        stage.stage === 'area_rule'
+          ? {
+              ...stage,
+              startedAt: previousPreferredProgress?.startedAt || stage.startedAt,
+              expiresAt: currentOffer.expiresAt || undefined,
+            }
+          : stage,
+      );
+    }
+
+    const previousNotifiedUids = currentOffer.notifiedPartnerUids || [];
+    const previouslyNotified = new Set([
+      ...previousNotifiedUids,
+      ...dispatchLogs.flatMap((area) =>
+        area.candidates
+          .filter((candidate) => candidate.notifiedAt)
+          .map((candidate) => candidate.partnerUid)
+          .filter((uid): uid is string => Boolean(uid)),
+      ),
+    ]);
+    const notificationStage = targetStage === 'area_rule' ? 'area_rule' : 'all';
+    const notificationUids = targetUids.filter(
+      (uid) => !oldRecipientUids.includes(uid) && !previouslyNotified.has(uid),
+    );
+    const updated = await Task.findOneAndUpdate(
+      {
+        _id: taskId,
+        operationsCreated: true,
+        operationsDispatchStartedAt: startingDispatch
+          ? { $exists: false }
+          : { $exists: true },
+        status: 'open',
+        assigneeId: null,
+        assigneeUid: null,
+        partnerId: null,
+        partnerUid: null,
+        'assignmentOffer.stage': currentOffer.stage,
+        'assignmentOffer.expiresAt': currentOffer.expiresAt ?? null,
+        updatedAt: task.updatedAt,
+      },
+      {
+        $set: {
+          ...(startingDispatch ? { operationsDispatchStartedAt: now } : {}),
+          operationsDispatchPreferredUids: selection.preferredPartnerUids,
+          operationsDispatchOtherUids: selection.otherEligiblePartnerUids,
+          assignmentStatus: 'pending',
+          assignmentOffer: {
+            stage: targetStage,
+            recipientUids: targetUids,
+            notifiedPartnerUids: previousNotifiedUids,
+            rejectedPartnerUids: currentOffer.rejectedPartnerUids || [],
+            notifiedAt: now,
+            expiresAt: targetStage === 'area_rule' ? currentOffer.expiresAt : null,
+          },
+          dispatchLogs,
+          dispatchProgress,
+        },
+        ...(startingDispatch
+          ? { $unset: { operationsDispatchStoppedAt: '' } }
+          : {}),
+      },
+      { new: true },
+    );
+    if (!updated) {
+      throw new ConflictError('Recipient selection changed because the dispatch stage advanced');
+    }
+
+    const notificationPartners = targetUids
+      .filter((uid) => notificationUids.includes(uid))
+      .map((uid) => selectedTiers[notificationStage].find((partner) => partner.uid === uid))
+      .filter((partner): partner is EligiblePartner => Boolean(partner));
+    let deliveredUids: string[] = [];
+    const expectedExpiresAt = targetStage === 'area_rule'
+      ? currentOffer.expiresAt || null
+      : null;
+    try {
+      deliveredUids = notificationPartners.length
+        ? await BookNowAutoAssignService.sendOfferNotification(
+            task,
+            notificationStage,
+            notificationPartners.map((partner) => partner.uid),
+            `selection_${now.getTime()}`,
+          )
+        : [];
+    } catch (error) {
+      logger.error('[BookNowAutoAssign] Operations recipient notification failed', {
+        taskId: String(taskId),
+        stage: targetStage,
+        message: error instanceof Error ? error.message : String(error),
+      });
+      const stopped = await BookNowAutoAssignService.stopOperationsDispatchAfterNotificationFailure(
+        taskId,
+        targetStage,
+        expectedExpiresAt,
+      );
+      if (stopped) {
+        return {
+          stage: 'closed',
+          notifiedCount: 0,
+          notificationAttemptedCount: notificationPartners.length,
+          dispatchStopped: true,
+          preferredPartnerUids: selection.preferredPartnerUids,
+          otherEligiblePartnerUids: selection.otherEligiblePartnerUids,
+        };
+      }
+      throw error;
+    }
+    if (deliveredUids.length) {
+      await BookNowAutoAssignService.recordOfferNotifications(taskId, deliveredUids, now);
+    }
+    const confirmedUids = new Set([...previouslyNotified, ...deliveredUids]);
+    const hasUnconfirmedRecipients = targetUids.some((uid) => !confirmedUids.has(uid));
+    if (
+      hasUnconfirmedRecipients &&
+      await BookNowAutoAssignService.stopOperationsDispatchAfterNotificationFailure(
+        taskId,
+        targetStage,
+        expectedExpiresAt,
+      )
+    ) {
+      return {
+        stage: 'closed',
+        notifiedCount: deliveredUids.length,
+        notificationAttemptedCount: notificationPartners.length,
+        dispatchStopped: true,
+        preferredPartnerUids: selection.preferredPartnerUids,
+        otherEligiblePartnerUids: selection.otherEligiblePartnerUids,
+      };
+    }
+    return {
+      stage: targetStage,
+      notifiedCount: deliveredUids.length,
+      notificationAttemptedCount: notificationPartners.length,
+      dispatchStopped: false,
+      preferredPartnerUids: selection.preferredPartnerUids,
+      otherEligiblePartnerUids: selection.otherEligiblePartnerUids,
+    };
   }
 
   static async closeOffersAtScheduledStart(taskIdValue: string): Promise<boolean> {
@@ -2112,6 +2770,7 @@ export class BookNowAutoAssignService {
     const task = await Task.findById(taskId).lean() as ITask | null;
     if (
       !task ||
+      (task.operationsCreated && !task.operationsDispatchStartedAt) ||
       task.status !== 'open' ||
       task.assigneeId ||
       task.assigneeUid ||
@@ -2146,8 +2805,19 @@ export class BookNowAutoAssignService {
     }
 
     const eligiblePartners = await BookNowAutoAssignService.findEligiblePartners(task);
-    const { tiers, configuredStageByUid } =
+    const tierResolution =
       await BookNowAutoAssignService.resolveOfferTiers(task, eligiblePartners);
+    let tiers = tierResolution.tiers;
+    if (task.operationsCreated) {
+      const selectedPreferredUids = new Set(task.operationsDispatchPreferredUids || []);
+      const selectedOtherUids = new Set(task.operationsDispatchOtherUids || []);
+      tiers = {
+        ...tiers,
+        area_rule: tiers.area_rule.filter((partner) => selectedPreferredUids.has(partner.uid)),
+        all: tiers.all.filter((partner) => selectedOtherUids.has(partner.uid)),
+      };
+    }
+    const { configuredStageByUid } = tierResolution;
     const notificationTiers = tiers;
     const activeUids = new Set(currentOffer.recipientUids || []);
     const rejectedUids = new Set(currentOffer.rejectedPartnerUids || []);
@@ -2185,6 +2855,7 @@ export class BookNowAutoAssignService {
         allRecipients,
         currentOffer.notifiedPartnerUids || [],
         currentOffer.rejectedPartnerUids || [],
+        undefined,
         currentOffer.stage,
         currentOffer.expiresAt,
         [],
@@ -2193,6 +2864,49 @@ export class BookNowAutoAssignService {
         nextStageDeadline,
         activePendingUids,
       );
+    }
+    if (task.operationsCreated && currentOffer.stage === 'area_rule') {
+      const closedAt = new Date();
+      const dispatchLogs = BookNowAutoAssignService.updateDispatchCandidateResponses(
+        task.dispatchLogs || [],
+        currentOffer.recipientUids || [],
+        'closed',
+        closedAt,
+      );
+      const dispatchProgress = BookNowAutoAssignService.buildDispatchProgress(
+        dispatchLogs,
+        task.dispatchProgress,
+        'closed',
+        closedAt,
+      );
+      dispatchProgress.stages = dispatchProgress.stages.map((stage) => ({
+        ...stage,
+        status: stage.status === 'in_progress' ? 'completed' : stage.status,
+        completedAt: stage.completedAt || closedAt,
+      }));
+      const closed = await Task.updateOne(
+        {
+          _id: taskId,
+          status: 'open',
+          'assignmentOffer.stage': currentOffer.stage,
+          'assignmentOffer.expiresAt': currentOffer.expiresAt,
+        },
+        {
+          $set: {
+            assignmentOffer: {
+              stage: 'closed',
+              recipientUids: [],
+              notifiedPartnerUids: currentOffer.notifiedPartnerUids || [],
+              rejectedPartnerUids: currentOffer.rejectedPartnerUids || [],
+              notifiedAt: closedAt,
+              expiresAt: null,
+            },
+            dispatchLogs,
+            dispatchProgress,
+          },
+        },
+      );
+      return closed.modifiedCount > 0;
     }
     return false;
   }
@@ -2209,6 +2923,7 @@ export class BookNowAutoAssignService {
     if (
       !task ||
       !isPartnerOfferTask(task) ||
+      task.operationsCreated ||
       task.status !== 'open' ||
       !isBookNowOfferBeforeScheduledStart(task) ||
       task.assigneeId ||
@@ -2325,6 +3040,7 @@ export class BookNowAutoAssignService {
       recipients,
       previouslyNotifiedUids,
       rejectedPartnerUids,
+      undefined,
       currentOffer?.stage,
       currentOffer?.expiresAt ?? null,
       recipientsToClose,
@@ -2354,11 +3070,38 @@ export class BookNowAutoAssignService {
     return { stage, notifiedCount };
   }
 
+  static async getOperationsBookingDispatchPreview(taskIdValue: string): Promise<{
+    preferredPartners: Array<Omit<EligiblePartner, 'phone'>>;
+    otherEligiblePartners: Array<Omit<EligiblePartner, 'phone'>>;
+  }> {
+    if (!mongoose.Types.ObjectId.isValid(taskIdValue)) {
+      throw new BadRequestError('A valid task is required');
+    }
+    const task = await Task.findById(new mongoose.Types.ObjectId(taskIdValue)).lean() as ITask | null;
+    if (!task) throw new NotFoundError('Task not found');
+    if (!task.operationsCreated || !isPartnerOfferTask(task)) {
+      throw new BadRequestError('Dispatch preview is only available for operations Book Now tasks');
+    }
+
+    const eligiblePartners = await BookNowAutoAssignService.findEligiblePartners(task);
+    const { tiers } = await BookNowAutoAssignService.resolveOfferTiers(task, eligiblePartners);
+    const withoutPhone = ({ phone: _phone, ...partner }: EligiblePartner) => partner;
+    return {
+      preferredPartners: tiers.area_rule.map(withoutPhone),
+      otherEligiblePartners: tiers.all.map(withoutPhone),
+    };
+  }
+
   static async retryUnnotifiedOffers(taskIdValue: string): Promise<boolean> {
     if (!mongoose.Types.ObjectId.isValid(taskIdValue)) return false;
     const taskId = new mongoose.Types.ObjectId(taskIdValue);
     const task = await Task.findById(taskId).lean() as ITask | null;
-    if (!task || task.status !== 'open' || !task.assignmentOffer) return false;
+    if (
+      !task ||
+      (task.operationsCreated && !task.operationsDispatchStartedAt) ||
+      task.status !== 'open' ||
+      !task.assignmentOffer
+    ) return false;
     if (!isBookNowOfferBeforeScheduledStart(task)) {
       await BookNowAutoAssignService.closeOffersAtScheduledStart(taskIdValue);
       return false;
@@ -2398,12 +3141,38 @@ export class BookNowAutoAssignService {
     }
     if (!recipientUids.length) return false;
 
-    const stage = offer.stage;
-    const deliveredUids = await BookNowAutoAssignService.sendOfferNotification(
-      task,
-      stage,
-      recipientUids,
-    );
+    const stage = offer.stage as OfferStage;
+    let deliveredUids: string[] = [];
+    try {
+      deliveredUids = await BookNowAutoAssignService.sendOfferNotification(
+        task,
+        stage,
+        recipientUids,
+      );
+    } catch (error) {
+      if (task.operationsCreated) {
+        logger.error('[BookNowAutoAssign] Operations retry notification failed', {
+          taskId: String(taskId),
+          stage,
+          message: error instanceof Error ? error.message : String(error),
+        });
+        await BookNowAutoAssignService.stopOperationsDispatchAfterNotificationFailure(
+          taskId,
+          stage,
+          offer.expiresAt || null,
+        );
+        return false;
+      }
+      throw error;
+    }
+    if (task.operationsCreated && deliveredUids.length < recipientUids.length) {
+      await BookNowAutoAssignService.stopOperationsDispatchAfterNotificationFailure(
+        taskId,
+        stage,
+        offer.expiresAt || null,
+      );
+      return false;
+    }
     if (!deliveredUids.length) return false;
 
     await BookNowAutoAssignService.recordOfferNotifications(
@@ -2425,6 +3194,10 @@ export class BookNowAutoAssignService {
     const task = await Task.findById(taskId).lean() as ITask | null;
     if (
       !task ||
+      (task.operationsCreated &&
+        (!task.operationsDispatchStartedAt ||
+          !Array.isArray(task.operationsDispatchPreferredUids) ||
+          !Array.isArray(task.operationsDispatchOtherUids))) ||
       task.status !== 'open' ||
       !isBookNowOfferBeforeScheduledStart(task) ||
       task.assigneeId ||
@@ -2440,8 +3213,19 @@ export class BookNowAutoAssignService {
     }
 
     const eligiblePartners = await BookNowAutoAssignService.findEligiblePartners(task);
-    const { tiers, configuredStageByUid } =
+    const tierResolution =
       await BookNowAutoAssignService.resolveOfferTiers(task, eligiblePartners);
+    let tiers = tierResolution.tiers;
+    if (task.operationsCreated) {
+      const selectedPreferredUids = new Set(task.operationsDispatchPreferredUids || []);
+      const selectedOtherUids = new Set(task.operationsDispatchOtherUids || []);
+      tiers = {
+        ...tiers,
+        area_rule: tiers.area_rule.filter((partner) => selectedPreferredUids.has(partner.uid)),
+        all: tiers.all.filter((partner) => selectedOtherUids.has(partner.uid)),
+      };
+    }
+    const { configuredStageByUid } = tierResolution;
     const notificationTiers = tiers;
     const rejectedUids = new Set(task.assignmentOffer.rejectedPartnerUids || []);
     const recipients = getAllBookNowOfferRecipients(notificationTiers).filter(
@@ -2472,6 +3256,7 @@ export class BookNowAutoAssignService {
       recipients,
       task.assignmentOffer.notifiedPartnerUids || [],
       task.assignmentOffer.rejectedPartnerUids || [],
+      undefined,
       'closed',
       task.assignmentOffer.expiresAt ?? null,
       [],

@@ -105,6 +105,24 @@ router.post(
 );
 
 router.get(
+  "/:id/dispatch-preview",
+  serviceAuthMiddleware,
+  asyncHandler(TaskController.getOperationsBookingDispatchPreview)
+);
+
+router.post(
+  "/:id/dispatch/start",
+  serviceAuthMiddleware,
+  asyncHandler(TaskController.startOperationsBookingDispatch)
+);
+
+router.patch(
+  "/:id/dispatch/selection",
+  serviceAuthMiddleware,
+  asyncHandler(TaskController.updateOperationsBookingDispatchSelection)
+);
+
+router.get(
   "/:id/reschedule/eligibility",
   serviceAuthMiddleware,
   authMiddleware,

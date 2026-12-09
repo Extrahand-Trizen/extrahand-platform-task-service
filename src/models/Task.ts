@@ -452,6 +452,10 @@ export interface ITask extends Document {
   /** marketplace = bid flow; book_now = paid upfront, ops assigns helper */
   bookingSource?: 'marketplace' | 'book_now';
   operationsCreated?: boolean;
+  operationsDispatchStartedAt?: Date;
+  operationsDispatchStoppedAt?: Date;
+  operationsDispatchPreferredUids?: string[];
+  operationsDispatchOtherUids?: string[];
   operationsPaymentStatus?: 'pending' | 'paid';
   isTeamPosted?: boolean;
   bookingOrderId?: string;
@@ -1174,6 +1178,10 @@ const TaskSchema = new Schema<ITask>(
       index: true,
     },
     operationsCreated: { type: Boolean, default: undefined, index: true },
+    operationsDispatchStartedAt: { type: Date, default: undefined },
+    operationsDispatchStoppedAt: { type: Date, default: undefined },
+    operationsDispatchPreferredUids: { type: [String], default: undefined },
+    operationsDispatchOtherUids: { type: [String], default: undefined },
     operationsPaymentStatus: {
       type: String,
       enum: ['pending', 'paid'],

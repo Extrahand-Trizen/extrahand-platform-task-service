@@ -15,8 +15,11 @@ import {
   isApplicableAreaRuleForTask,
   isEligiblePartnerForBookNowTask,
   isBookNowOfferBeforeScheduledStart,
+  filterUnnotifiedOfferRecipients,
   filterTeamPostedPartnerUids,
   mergeActiveOfferRecipients,
+  selectOperationsOfferTiers,
+  EligiblePartner,
   IDispatchAreaLog,
   phoneMatchesExcluded,
 } from '../services/BookNowAutoAssignService';
@@ -26,6 +29,7 @@ import {
   isPartnerOfferTask,
   partnerOfferTaskMongoFilter,
 } from '../utils/partnerOfferTasks';
+import { applyTaskAreaToLocation } from '../utils/resolveTaskArea';
 
 assert.equal(
   isHourlyPartnerOfferTask({ categoryLabel: 'Hourly Based' }),
@@ -61,6 +65,79 @@ assert.equal(
   ),
   true,
   'Configured preferred partners must match by saved profile ID as well as Firebase UID',
+);
+const preferredDispatchPartner: EligiblePartner = {
+  uid: 'preferred-1',
+  profileId: 'preferred-profile-1',
+  name: 'Preferred partner',
+  distKm: 1,
+  workArea: 'Siddipet',
+  workAreaDistKm: 0,
+};
+const otherDispatchPartner: EligiblePartner = {
+  uid: 'other-1',
+  profileId: 'other-profile-1',
+  name: 'Other partner',
+  distKm: 2,
+  workArea: 'Siddipet',
+  workAreaDistKm: 0,
+};
+const unselectedPreferredDispatchPartner: EligiblePartner = {
+  ...preferredDispatchPartner,
+  uid: 'preferred-2',
+  profileId: 'preferred-profile-2',
+  name: 'Unselected preferred partner',
+};
+const unselectedOtherDispatchPartner: EligiblePartner = {
+  ...otherDispatchPartner,
+  uid: 'other-2',
+  profileId: 'other-profile-2',
+  name: 'Unselected other partner',
+};
+const selectedOfferTiers = selectOperationsOfferTiers(
+  {
+    preferred: [],
+    area_rule: [preferredDispatchPartner, unselectedPreferredDispatchPartner],
+    all: [otherDispatchPartner, unselectedOtherDispatchPartner],
+  },
+  {
+    preferredPartnerUids: ['preferred-1'],
+    otherEligiblePartnerUids: ['other-1'],
+  },
+);
+assert.deepEqual(
+  selectedOfferTiers.area_rule.map(({ uid }) => uid),
+  ['preferred-1'],
+  'Dispatch must retain only selected preferred partners',
+);
+assert.deepEqual(
+  selectedOfferTiers.all.map(({ uid }) => uid),
+  ['other-1'],
+  'Dispatch must retain only selected other eligible partners',
+);
+const otherOnlyOfferTiers = selectOperationsOfferTiers(
+  {
+    preferred: [],
+    area_rule: [preferredDispatchPartner, unselectedPreferredDispatchPartner],
+    all: [otherDispatchPartner, unselectedOtherDispatchPartner],
+  },
+  {
+    preferredPartnerUids: [],
+    otherEligiblePartnerUids: ['other-1'],
+  },
+);
+assert.equal(
+  getFirstAvailableOfferStage(otherOnlyOfferTiers),
+  'all',
+  'Selected other partners must be the first stage when no preferred partners are selected',
+);
+assert.deepEqual(
+  filterUnnotifiedOfferRecipients(
+    [preferredDispatchPartner, unselectedPreferredDispatchPartner],
+    ['preferred-1'],
+  ).map(({ uid }) => uid),
+  ['preferred-2'],
+  'Manual restart must only re-notify partners without a confirmed previous push',
 );
 const staleDispatchProgress: NonNullable<ITask['dispatchProgress']> = {
   currentStage: 'all',
@@ -275,6 +352,36 @@ assert.deepStrictEqual(
 assert.ok(
   !siddipetAreas.some(({ area }) => area === 'Secunderabad'),
   'Secunderabad partners must not be included for Siddipet work',
+);
+
+const operationsSiddipetLocation = {
+  type: 'Point' as const,
+  coordinates: [78.82191805546125, 18.103970674812864] as [number, number],
+  address: 'Kalvakunta - Kazipur Road, padmanayak gardens, Siddipet',
+  city: 'Kalvakunta - Kazipur Road',
+  state: 'Telangana',
+  pinCode: '502103',
+  country: 'IN',
+};
+const resolvedOperationsSiddipetLocation =
+  applyTaskAreaToLocation(operationsSiddipetLocation);
+assert.equal(
+  resolvedOperationsSiddipetLocation?.city,
+  'Siddipet',
+  'An address-like saved city must not override the actual city at the end of the address',
+);
+assert.equal(
+  resolvedOperationsSiddipetLocation?.taskArea,
+  'padmanayak gardens',
+  'Operations address parsing must infer the area immediately preceding its resolved city',
+);
+assert.deepStrictEqual(
+  buildOrderedWorkAreasForDispatch({
+    ...siddipetTask,
+    location: operationsSiddipetLocation,
+  } as any).map(({ area }) => area),
+  ['padmanayak gardens', 'Siddipet'],
+  'Dispatch must use address-derived area and city when the stored city field contains a road name',
 );
 
 const hyderabadTask = {
@@ -574,4 +681,16 @@ assert.deepStrictEqual(
   'Candidate tiers stay intact; team-recipient filtering happens before sending',
 );
 
-console.log('bookNowDispatchWorkAreas.test.ts: all tests passed');
+async function verifyOperationsCreatedTasksDoNotStartDispatch(): Promise<void> {
+  const result = await BookNowAutoAssignService.dispatchBookNowOffers({
+    operationsCreated: true,
+  } as ITask);
+  assert.equal(result.assigned, false);
+  assert.match(result.reason || '', /read-only dispatch preview/);
+  console.log('bookNowDispatchWorkAreas.test.ts: all tests passed');
+}
+
+void verifyOperationsCreatedTasksDoNotStartDispatch().catch((error) => {
+  console.error(error);
+  process.exitCode = 1;
+});

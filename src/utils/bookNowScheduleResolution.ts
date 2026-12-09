@@ -181,10 +181,12 @@ export type BookNowSlotCheck = {
   scheduledTimeStart?: string;
   timeSlot?: BookNowTimeBucket;
   durationMinutes?: number;
+  requiredPartnerCategory?: string;
 };
 
 export type BookNowSchedulableLine = {
   categorySlug?: string;
+  partnerCategoryId?: string;
   schedule?: ResolvedBookNowLineSchedule | null;
   durationMinutes?: number;
   quantity?: number;
@@ -201,8 +203,10 @@ export function collectCategoryBookNowSlotChecks(
 
     const rawCategory = String(line.categorySlug || "default").trim().toLowerCase();
     const category = resolveParentCategory(rawCategory).slug;
+    const requiredPartnerCategory = String(line.partnerCategoryId || '').trim().toLowerCase();
     const slotKey = [
       category,
+      requiredPartnerCategory,
       schedule.scheduledDate,
       schedule.scheduledTimeStart || "",
       schedule.timeSlot || "",
@@ -219,6 +223,7 @@ export function collectCategoryBookNowSlotChecks(
         scheduledTimeStart: schedule.scheduledTimeStart,
         timeSlot: schedule.timeSlot,
         durationMinutes: Math.max(lineDuration, Number(schedule.durationMinutes) || 0),
+        ...(requiredPartnerCategory ? { requiredPartnerCategory } : {}),
       });
     }
   }

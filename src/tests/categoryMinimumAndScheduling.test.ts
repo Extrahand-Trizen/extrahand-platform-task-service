@@ -186,6 +186,15 @@ const repairCheck = multiCatChecks.find((c) => c.durationMinutes === 60);
 assert.ok(cleaningCheck, 'Cleaning check must have combined 120 mins duration');
 assert.ok(repairCheck, 'Repair check must have independent 60 mins duration');
 
+const packageServiceChecks = collectCategoryBookNowSlotChecks([
+  { ...slotA, partnerCategoryId: 'bathroom-cleaning' },
+  { ...slotB, partnerCategoryId: 'home-cleaning' },
+]);
+assert.equal(packageServiceChecks.length, 2);
+assert.deepEqual(
+  new Set(packageServiceChecks.map((check) => check.requiredPartnerCategory)),
+  new Set(['bathroom-cleaning', 'home-cleaning']),
+);
 
 // Test G: Subcategories under 'home-cleaning' (full-house + kitchen) pool together towards parent minimum
 const subcategoryLines: BookNowMinimumCheckoutLine[] = [

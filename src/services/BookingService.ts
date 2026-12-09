@@ -17,7 +17,13 @@ import {
   resolveParentCategory,
   resolvePartnerCategoryId,
 } from '../utils/bookNowClientCatalog';
-import { BadRequestError, NotFoundError, ForbiddenError, ConflictError } from '../errors/AppError';
+import {
+  BadRequestError,
+  NotFoundError,
+  ForbiddenError,
+  ConflictError,
+  ServiceUnavailableError,
+} from '../errors/AppError';
 import logger from '../config/logger';
 import {
   assertBookNowSlotAvailable,
@@ -247,6 +253,68 @@ async function assertBookNowLocationAvailable(
   }
 }
 
+export type PackageTermsAcceptanceInput = {
+  accepted: true;
+  version: string;
+  acceptedAt: string;
+  terms: string[];
+};
+
+function getExpectedMaintenancePackageTerms(config: {
+  validityDays?: number;
+  reschedulingCutoffHours?: number;
+  cancellationPolicyText?: string;
+  expiryPolicyText?: string;
+}, version: string): string[] {
+  const isLegacyVersion = version === 'maintenance-package-terms-v1';
+  const validityDays = Math.max(1, Number(config.validityDays || (isLegacyVersion ? 1 : 30)));
+  const cutoffHours = isLegacyVersion
+    ? Number(config.reschedulingCutoffHours || 0)
+    : Number(config.reschedulingCutoffHours ?? 24);
+  const cancellationPolicy = config.cancellationPolicyText?.trim();
+  const expiryPolicy = config.expiryPolicyText?.trim();
+
+  return [
+    `Cancellation: ${[
+      isLegacyVersion
+        ? 'You may cancel the entire package only before Visit 1 begins.'
+        : 'Cancel the full package only before Visit 1 begins.',
+      isLegacyVersion
+        ? 'After any visit is completed, the package cannot be cancelled.'
+        : 'Once any visit is completed, the package cannot be cancelled.',
+      'Individual visits cannot be cancelled.',
+      cancellationPolicy ? `Cancellation charges/refunds: ${cancellationPolicy}` : '',
+    ]
+      .filter(Boolean)
+      .join(' ')}`,
+    `Rescheduling: ${[
+      isLegacyVersion
+        ? cutoffHours > 0
+          ? `Upcoming, incomplete visits may be rescheduled at least ${cutoffHours} hours before the appointment.`
+          : 'Upcoming, incomplete visits may be rescheduled according to the package rescheduling policy.'
+        : cutoffHours > 0
+          ? `Reschedule upcoming visits at least ${cutoffHours} hours before the appointment.`
+          : 'Reschedule upcoming visits according to the package policy.',
+      isLegacyVersion
+        ? 'Other visits are not affected. Completed visits cannot be rescheduled.'
+        : 'Other visits are unchanged. Completed visits cannot be rescheduled.',
+    ].join(' ')}`,
+    `Validity and expiry: ${[
+      `The package is valid for ${validityDays} days from purchase.`,
+      'Unused visits expire when the validity period ends.',
+      expiryPolicy ? `Expiry policy: ${expiryPolicy}` : '',
+    ]
+      .filter(Boolean)
+      .join(' ')}`,
+    ...(isLegacyVersion
+      ? [
+          'Partner availability: If a partner becomes unavailable, we will try to assign another eligible partner.',
+          'Package completion: The package is automatically completed after all visits are completed.',
+        ]
+      : ['Package completion: The package completes automatically when all visits are completed.']),
+  ];
+}
+
 export type BookingLineInput = {
   skuSlug?: string;
   categorySlug?: string;
@@ -283,6 +351,8 @@ export type BookingLineInput = {
   packageVisitNumber?: number;
   packageVisitCount?: number;
   packageAllowedWeekdays?: number[];
+  packageSchedulingPlanId?: 'weekdays_only' | 'all_days';
+  packageTermsAcceptance?: PackageTermsAcceptanceInput;
 };
 
 const VARIANT_PRICED_LINE_FIELDS = ['bathroomCount', 'fridgeDoorType', 'sofaTierId', 'acVariantId', 'applianceVariantId'] as const;
@@ -343,6 +413,14 @@ type ResolvedLine = {
   packageVisitNumber?: number;
   packageVisitCount?: number;
   packageAllowedWeekdays?: number[];
+  packageSchedulingPlanId?: 'weekdays_only' | 'all_days';
+  packageTermsAcceptance?: PackageTermsAcceptanceInput;
+  packageScheduleStatus?: 'pending' | 'scheduled' | 'completed';
+  packageMinimumGapDays?: number;
+  packageAdvanceBookingWindowDays?: number;
+  packageReschedulingCutoffHours?: number;
+  packageExpiresAt?: Date;
+  packageSamePartnerPreference?: boolean;
 };
 
 type PendingBookingLine = {
@@ -376,6 +454,14 @@ type PendingBookingLine = {
   packageVisitNumber?: number;
   packageVisitCount?: number;
   packageAllowedWeekdays?: number[];
+  packageSchedulingPlanId?: 'weekdays_only' | 'all_days';
+  packageTermsAcceptance?: PackageTermsAcceptanceInput;
+  packageScheduleStatus?: 'pending' | 'scheduled' | 'completed';
+  packageMinimumGapDays?: number;
+  packageAdvanceBookingWindowDays?: number;
+  packageReschedulingCutoffHours?: number;
+  packageExpiresAt?: string;
+  packageSamePartnerPreference?: boolean;
 };
 
 const MAX_ONE_TIME_RESCHEDULES = 2;
@@ -655,6 +741,14 @@ function serializePendingLine(line: ResolvedLine): PendingBookingLine {
     packageVisitNumber: line.packageVisitNumber,
     packageVisitCount: line.packageVisitCount,
     packageAllowedWeekdays: line.packageAllowedWeekdays,
+    packageSchedulingPlanId: line.packageSchedulingPlanId,
+    packageTermsAcceptance: line.packageTermsAcceptance,
+    packageScheduleStatus: line.packageScheduleStatus,
+    packageMinimumGapDays: line.packageMinimumGapDays,
+    packageAdvanceBookingWindowDays: line.packageAdvanceBookingWindowDays,
+    packageReschedulingCutoffHours: line.packageReschedulingCutoffHours,
+    packageExpiresAt: line.packageExpiresAt?.toISOString(),
+    packageSamePartnerPreference: line.packageSamePartnerPreference,
   };
 }
 
@@ -695,6 +789,14 @@ function deserializePendingLine(line: PendingBookingLine): ResolvedLine {
     packageVisitNumber: line.packageVisitNumber,
     packageVisitCount: line.packageVisitCount,
     packageAllowedWeekdays: line.packageAllowedWeekdays,
+    packageSchedulingPlanId: line.packageSchedulingPlanId,
+    packageTermsAcceptance: line.packageTermsAcceptance,
+    packageScheduleStatus: line.packageScheduleStatus,
+    packageMinimumGapDays: line.packageMinimumGapDays,
+    packageAdvanceBookingWindowDays: line.packageAdvanceBookingWindowDays,
+    packageReschedulingCutoffHours: line.packageReschedulingCutoffHours,
+    packageExpiresAt: line.packageExpiresAt ? new Date(line.packageExpiresAt) : undefined,
+    packageSamePartnerPreference: line.packageSamePartnerPreference,
     skuId: line.skuId && mongoose.Types.ObjectId.isValid(line.skuId)
       ? new mongoose.Types.ObjectId(line.skuId)
       : undefined,
@@ -1451,7 +1553,7 @@ export class BookingService {
   }
 
   /** Use package name + price from the mobile app (source of truth). */
-  private static resolveLineFromClient(line: BookingLineInput): ResolvedLine {
+  private static async resolveLineFromClient(line: BookingLineInput): Promise<ResolvedLine> {
     const normalized = this.normalizeLineInput(line);
     const lineFlowConfig = resolveBookNowServiceFlowConfig({
       categorySlug: normalized.categorySlug,
@@ -1472,6 +1574,17 @@ export class BookingService {
     const packageId = enriched.skuSlug!;
     const name = String(line.name || '').trim();
     const quantity = normalized.quantity || 1;
+    const maintenancePackage =
+      Number(normalized.packageVisitCount || 1) > 1
+        ? await CatalogService.getSkuDetail(packageId, catalogId)
+        : null;
+    if (
+      maintenancePackage &&
+      line.catalogSkuId &&
+      String(maintenancePackage.sku._id) !== String(line.catalogSkuId)
+    ) {
+      throw new BadRequestError('The selected maintenance package service is no longer available');
+    }
 
     let lineTotal: number;
     if (line.lineTotal != null && Number.isFinite(line.lineTotal)) {
@@ -1486,14 +1599,22 @@ export class BookingService {
       throw new BadRequestError(`Invalid price for ${name}`);
     }
 
-    const durationMinutes = resolveBookNowLineDurationMinutes(60, line.durationMinutes);
+    const durationMinutes = maintenancePackage
+      ? resolveBookNowLineDurationMinutes(
+          Number(maintenancePackage.sku.durationMinutes || 60),
+        )
+      : resolveBookNowLineDurationMinutes(60, line.durationMinutes);
 
     return {
+      skuId: maintenancePackage?.sku._id,
       packageSlug: packageId,
       categorySlug: catalogId,
-      categoryLabel: resolveBookNowCategoryLabel(catalogId),
-      taskCategory: resolveBookNowTaskCategory(catalogId),
-      pricingUnit: 'fixed',
+      categoryLabel: maintenancePackage?.category?.name || resolveBookNowCategoryLabel(catalogId),
+      taskCategory: normalizeBookNowTaskCategory(
+        maintenancePackage?.sku.taskCategory || resolveBookNowTaskCategory(catalogId),
+      ),
+      partnerCategoryId: maintenancePackage?.sku.partnerCategoryId || undefined,
+      pricingUnit: maintenancePackage?.sku.pricingUnit || 'fixed',
       quantity,
       lineTotal,
       durationMinutes,
@@ -1510,6 +1631,8 @@ export class BookingService {
       packageVisitNumber: normalized.packageVisitNumber,
       packageVisitCount: normalized.packageVisitCount,
       packageAllowedWeekdays: normalized.packageAllowedWeekdays,
+      packageSchedulingPlanId: normalized.packageSchedulingPlanId,
+      packageTermsAcceptance: normalized.packageTermsAcceptance,
     };
   }
 
@@ -1590,6 +1713,7 @@ export class BookingService {
       bookingKind: normalized.bookingKind,
       serviceType: normalized.serviceType,
       consultationMeta: normalized.consultationMeta,
+      packageTermsAcceptance: normalized.packageTermsAcceptance,
     };
   }
 
@@ -2037,9 +2161,14 @@ export class BookingService {
         categorySlug: string;
         packageSlug: string;
         visitCount: number;
+        minimumGapDays: number;
         allowedWeekdays: number[];
+        planId?: 'weekdays_only' | 'all_days';
+        planPrice?: number;
+        termsAcceptanceFingerprint: string;
         visitNumbers: number[];
         dates: Set<string>;
+        lines: ResolvedLine[];
       }
     >();
     const today = formatScheduleDateKey(new Date());
@@ -2048,11 +2177,24 @@ export class BookingService {
         `${resolveParentCategory(line.categorySlug).slug}::${line.packageSlug.trim().toLowerCase()}`,
       );
       const configuredVisitCount = Number(content?.packageConfig?.visitCount || 1);
+      const configuredPlans = content?.packageConfig?.schedulingPlans || [];
+      const selectedPlan = configuredPlans.find(
+        (plan) => plan.planId === line.packageSchedulingPlanId,
+      );
+      const expectedWeekdays = selectedPlan?.allowedWeekdays;
+      const configuredMinimumGapDays = Number(content?.packageConfig?.minimumGapDays || 0);
+      const configuredRescheduleCutoffHours = Number(
+        content?.packageConfig?.reschedulingCutoffHours ?? 24,
+      );
+      const configuredValidityDays = Number(content?.packageConfig?.validityDays || 30);
+      const configuredSamePartnerPreference =
+        content?.packageConfig?.samePartnerPreference === true;
       const hasPackageMetadata = Boolean(
         line.packageGroupId ||
           line.packageVisitNumber != null ||
           line.packageVisitCount != null ||
-          line.packageAllowedWeekdays,
+          line.packageAllowedWeekdays ||
+          line.packageSchedulingPlanId,
       );
       if (configuredVisitCount <= 1) {
         if (hasPackageMetadata) {
@@ -2060,65 +2202,128 @@ export class BookingService {
         }
         continue;
       }
+      const acceptance = line.packageTermsAcceptance;
+      const expectedTerms = getExpectedMaintenancePackageTerms(
+        content?.packageConfig || {},
+        acceptance?.version || '',
+      );
+      if (
+        !acceptance ||
+        acceptance.accepted !== true ||
+        !['maintenance-package-terms-v1', 'maintenance-package-terms-v2'].includes(
+          acceptance.version,
+        ) ||
+        !Number.isFinite(Date.parse(acceptance.acceptedAt)) ||
+        JSON.stringify(acceptance.terms) !== JSON.stringify(expectedTerms)
+      ) {
+        throw new BadRequestError('Accept the current maintenance package terms before booking');
+      }
+      const termsAcceptanceFingerprint = JSON.stringify({
+        version: acceptance.version,
+        acceptedAt: acceptance.acceptedAt,
+        terms: acceptance.terms,
+      });
       if (
         !line.packageGroupId ||
         line.packageVisitCount !== configuredVisitCount ||
         !Number.isInteger(line.packageVisitNumber) ||
         !Array.isArray(line.packageAllowedWeekdays) ||
         line.packageAllowedWeekdays.length === 0 ||
-        line.packageAllowedWeekdays.some((day) => !Number.isInteger(day) || day < 0 || day > 6)
+        line.packageAllowedWeekdays.some((day) => !Number.isInteger(day) || day < 0 || day > 6) ||
+        (configuredPlans.length > 0 && !selectedPlan) ||
+        (expectedWeekdays &&
+          JSON.stringify([...line.packageAllowedWeekdays].sort((a, b) => a - b)) !==
+            JSON.stringify([...expectedWeekdays].sort((a, b) => a - b)))
       ) {
-        throw new BadRequestError('Schedule every visit included in this package');
+        throw new BadRequestError('Select a valid scheduling plan for every package visit');
       }
       const visitDate = formatScheduleDateKey(line.schedule?.scheduledDateValue);
-      if (!visitDate || !today) {
-        throw new BadRequestError('A valid date is required for every package visit');
+      if ((!visitDate && line.packageVisitNumber === 1) || !today) {
+        throw new BadRequestError('A valid first visit date is required for package purchase');
       }
       const toUtcDay = (dateKey: string) => {
         const [year, month, day] = dateKey.split('-').map(Number);
         return Date.UTC(year, month - 1, day);
       };
       const purchaseDay = toUtcDay(today);
-      const visitDay = toUtcDay(visitDate);
+      const visitDay = visitDate ? toUtcDay(visitDate) : null;
       const lastValidDay =
-        purchaseDay + (Number(content?.packageConfig?.validityDays || 30) - 1) * 86400000;
-      const weekday = new Date(visitDay).getUTCDay();
-      if (
-        visitDay < purchaseDay ||
-        visitDay > lastValidDay ||
-        !line.packageAllowedWeekdays.includes(weekday)
-      ) {
-        throw new BadRequestError('Package visits must use selected weekdays within package validity');
+        purchaseDay + (configuredValidityDays - 1) * 86400000;
+      if (visitDay !== null) {
+        const weekday = new Date(visitDay).getUTCDay();
+        if (
+          visitDay < purchaseDay ||
+          visitDay > lastValidDay ||
+          !line.packageAllowedWeekdays.includes(weekday)
+        ) {
+          throw new BadRequestError('Package visits must follow the selected plan and package validity');
+        }
       }
+      const expiryDay = new Date(lastValidDay);
+      line.packageScheduleStatus = visitDate ? 'scheduled' : 'pending';
+      line.packageMinimumGapDays = configuredMinimumGapDays;
+      line.packageAdvanceBookingWindowDays = configuredValidityDays;
+      line.packageReschedulingCutoffHours = configuredRescheduleCutoffHours;
+      line.packageExpiresAt = expiryDay;
+      line.packageSamePartnerPreference = configuredSamePartnerPreference;
       const group = packageGroups.get(line.packageGroupId) || {
         categorySlug: line.categorySlug,
         packageSlug: line.packageSlug,
         visitCount: configuredVisitCount,
+        minimumGapDays: configuredMinimumGapDays,
         allowedWeekdays: [...line.packageAllowedWeekdays].sort((a, b) => a - b),
+        planId: line.packageSchedulingPlanId,
+        planPrice: selectedPlan?.price,
+        termsAcceptanceFingerprint,
         visitNumbers: [],
         dates: new Set<string>(),
+        lines: [],
       };
       const normalizedWeekdays = [...line.packageAllowedWeekdays].sort((a, b) => a - b);
       if (
         group.categorySlug !== line.categorySlug ||
         group.packageSlug !== line.packageSlug ||
         group.visitCount !== configuredVisitCount ||
+        group.minimumGapDays !== configuredMinimumGapDays ||
+        group.planId !== line.packageSchedulingPlanId ||
+        group.termsAcceptanceFingerprint !== termsAcceptanceFingerprint ||
         JSON.stringify(group.allowedWeekdays) !== JSON.stringify(normalizedWeekdays) ||
         group.visitNumbers.includes(line.packageVisitNumber!) ||
-        group.dates.has(visitDate)
+        (visitDate != null && group.dates.has(visitDate))
       ) {
         throw new BadRequestError('Package visit schedule is inconsistent');
       }
       group.visitNumbers.push(line.packageVisitNumber!);
-      group.dates.add(visitDate);
+      if (visitDate) group.dates.add(visitDate);
+      group.lines.push(line);
       packageGroups.set(line.packageGroupId, group);
     }
     for (const group of packageGroups.values()) {
+      const orderedDates = [...group.dates].sort();
       if (
         group.visitNumbers.length !== group.visitCount ||
-        group.visitNumbers.some((visitNumber) => visitNumber < 1 || visitNumber > group.visitCount)
+        group.visitNumbers.some((visitNumber) => visitNumber < 1 || visitNumber > group.visitCount) ||
+        !group.lines.some((line) => line.packageVisitNumber === 1 && line.schedule) ||
+        orderedDates.some((date, index) => {
+          if (index === 0) return false;
+          const [year, month, day] = date.split('-').map(Number);
+          const [previousYear, previousMonth, previousDay] = orderedDates[index - 1].split('-').map(Number);
+          const currentDay = Date.UTC(year, month - 1, day);
+          const previousDayTimestamp = Date.UTC(previousYear, previousMonth - 1, previousDay);
+          return currentDay - previousDayTimestamp < group.minimumGapDays * 86400000;
+        })
       ) {
-        throw new BadRequestError('Schedule every visit included in this package');
+        throw new BadRequestError('Package visits must all be scheduled with the configured minimum gap');
+      }
+      if (group.planPrice != null) {
+        const perVisitPrice = Math.round((group.planPrice / group.visitCount) * 100) / 100;
+        group.lines.forEach((line, index) => {
+          line.quantity = 1;
+          line.lineTotal =
+            index === group.lines.length - 1
+              ? Math.round((group.planPrice! - perVisitPrice * (group.visitCount - 1)) * 100) / 100
+              : perVisitPrice;
+        });
       }
     }
 
@@ -2258,6 +2463,7 @@ export class BookingService {
               area: resolveBookingAreaForCapacity(address),
               lat: Array.isArray(address.coordinates) ? address.coordinates[1] : undefined,
               lng: Array.isArray(address.coordinates) ? address.coordinates[0] : undefined,
+              requiredPartnerCategory: slotCheck.requiredPartnerCategory,
             });
           } catch (error) {
             if (error instanceof Error && error.message === 'SLOT_UNAVAILABLE') {
@@ -2422,6 +2628,21 @@ export class BookingService {
               packageVisitNumber: line.packageVisitNumber,
               packageVisitCount: line.packageVisitCount,
               packageAllowedWeekdays: line.packageAllowedWeekdays,
+              packageSchedulingPlanId: line.packageSchedulingPlanId,
+              ...(line.packageTermsAcceptance
+                ? {
+                    packageTermsAcceptance: {
+                      ...line.packageTermsAcceptance,
+                      acceptedAt: new Date(line.packageTermsAcceptance.acceptedAt),
+                    },
+                  }
+                : {}),
+              packageScheduleStatus: line.packageScheduleStatus,
+              packageMinimumGapDays: line.packageMinimumGapDays,
+              packageAdvanceBookingWindowDays: line.packageAdvanceBookingWindowDays,
+              packageReschedulingCutoffHours: line.packageReschedulingCutoffHours,
+              packageExpiresAt: line.packageExpiresAt,
+              packageSamePartnerPreference: line.packageSamePartnerPreference,
               skuSnapshot: {
                 name: line.snapshotName,
                 slug: line.packageSlug,
@@ -2531,7 +2752,9 @@ export class BookingService {
             totalPaid: Math.max(0, pricing.total - coinDiscountRequest),
           },
           bookNowLineItems: resolvedLinesWithSchedule.map((line) => ({
-            taskId: `${placeholderTaskId}:${line.packageSlug}`,
+            taskId: line.packageGroupId && line.packageVisitNumber
+              ? `${placeholderTaskId}:maintenance:${encodeURIComponent(line.packageGroupId)}:visit-${line.packageVisitNumber}`
+              : `${placeholderTaskId}:${line.packageSlug}`,
             taskTitle: line.title,
             lineAmountRupees: line.lineTotal,
             catalogId: line.categorySlug,
@@ -3232,7 +3455,96 @@ export class BookingService {
   private static async materializeBookingTasks(
     order: InstanceType<typeof BookingOrder>,
   ): Promise<InstanceType<typeof Task>[]> {
-    const items = await BookingItem.find({ orderId: order.orderId }).sort({
+    const rawPending = (order.pendingLines || []) as PendingBookingLine[];
+    let items = await BookingItem.find({ orderId: order.orderId }).sort({
+      checkoutLineIndex: 1,
+      createdAt: 1,
+    });
+
+    const assignedLineIndexes = new Set(
+      items
+        .map((item) => item.checkoutLineIndex)
+        .filter((index): index is number => Number.isInteger(index)),
+    );
+    for (const item of items) {
+      if (Number.isInteger(item.checkoutLineIndex)) continue;
+      const missingIndex = rawPending.findIndex((_, index) => !assignedLineIndexes.has(index));
+      if (missingIndex < 0) continue;
+      item.checkoutLineIndex = missingIndex;
+      assignedLineIndexes.add(missingIndex);
+      await item.save();
+    }
+
+    for (let index = 0; index < rawPending.length; index += 1) {
+      if (assignedLineIndexes.has(index)) continue;
+      const line = deserializePendingLine(rawPending[index]);
+      try {
+        const ensuredItem = await BookingItem.findOneAndUpdate(
+          { orderId: order.orderId, checkoutLineIndex: index },
+          {
+            $setOnInsert: {
+              orderId: order.orderId,
+              checkoutLineIndex: index,
+              ...(line.skuId ? { skuId: line.skuId } : {}),
+              ...(line.variantId ? { variantId: line.variantId } : {}),
+              addonIds: line.addonIds,
+              quantity: line.quantity,
+              unitPrice: line.lineTotal / line.quantity,
+              lineTotal: line.lineTotal,
+              status: 'active',
+              packageGroupId: line.packageGroupId,
+              packageVisitNumber: line.packageVisitNumber,
+              packageVisitCount: line.packageVisitCount,
+              packageAllowedWeekdays: line.packageAllowedWeekdays,
+              packageSchedulingPlanId: line.packageSchedulingPlanId,
+              ...(line.packageTermsAcceptance
+                ? {
+                    packageTermsAcceptance: {
+                      ...line.packageTermsAcceptance,
+                      acceptedAt: new Date(line.packageTermsAcceptance.acceptedAt),
+                    },
+                  }
+                : {}),
+              packageScheduleStatus: line.packageScheduleStatus,
+              packageMinimumGapDays: line.packageMinimumGapDays,
+              packageAdvanceBookingWindowDays: line.packageAdvanceBookingWindowDays,
+              packageReschedulingCutoffHours: line.packageReschedulingCutoffHours,
+              packageExpiresAt: line.packageExpiresAt,
+              packageSamePartnerPreference: line.packageSamePartnerPreference,
+              skuSnapshot: {
+                name: line.snapshotName,
+                slug: line.packageSlug,
+                categorySlug: line.categorySlug,
+              },
+              serviceFlowType: line.serviceFlowType || order.serviceFlowType || 'standard',
+              bookingKind: line.bookingKind || order.bookingKind || 'standard',
+              serviceType: line.serviceType || order.serviceType,
+              consultationMeta: line.consultationMeta || order.consultationMeta,
+              ...bookingItemScheduleFields(line),
+            },
+          },
+          { new: true, upsert: true, setDefaultsOnInsert: true },
+        );
+        if (!ensuredItem) {
+          throw new ConflictError('Booking line could not be restored');
+        }
+      } catch (error) {
+        const duplicateLine =
+          typeof error === 'object' &&
+          error !== null &&
+          'code' in error &&
+          (error as { code?: unknown }).code === 11000;
+        if (!duplicateLine) throw error;
+        const existingItem = await BookingItem.findOne({
+          orderId: order.orderId,
+          checkoutLineIndex: index,
+        });
+        if (!existingItem) throw error;
+      }
+      assignedLineIndexes.add(index);
+    }
+
+    items = await BookingItem.find({ orderId: order.orderId }).sort({
       checkoutLineIndex: 1,
       createdAt: 1,
     });
@@ -3248,7 +3560,6 @@ export class BookingService {
     }
     const existingTaskIds = items.map((item) => item.taskId).filter(Boolean);
 
-    const rawPending = (order.pendingLines || []) as PendingBookingLine[];
     const consultationSourceTaskId = String(order.consultationMeta?.sourceTaskId || '').trim();
     const consultationSourceQuotationId = String(order.consultationMeta?.sourceQuotationId || '').trim();
     const isConsultationProjectOrder =
@@ -3266,64 +3577,68 @@ export class BookingService {
       throw new BadRequestError('Consultation project order is missing its source quotation data');
     }
 
-    if (existingTaskIds.length > 0 && existingTaskIds.length >= rawPending.length) {
+    if (existingTaskIds.length > 0) {
       const existingTasks = await Task.find({ _id: { $in: existingTaskIds } }).sort({ createdAt: 1 });
-      if (
-        isConsultationProjectOrder &&
-        sourceConsultationTask &&
-        sourceQuotation &&
-        existingTasks.some((task) => String(task._id) === String(sourceConsultationTask._id))
-      ) {
-        const transitionPatch = buildConsultationTaskProjectTransitionPatch({
-          task: sourceConsultationTask as any,
-          quotation: sourceQuotation as any,
-          projectTitle: order.consultationMeta?.projectTitle,
-          projectStartDate: order.scheduledDate,
-          projectBookingOrderId: order.orderId,
-          bookingItemId: items[0]?._id ? String(items[0]._id) : undefined,
-          requesterUid: order.customerUid,
-        });
+      if (existingTasks.length < rawPending.length) {
+        // Continue below to recreate missing tasks from the retained booking snapshot.
+      } else {
+        if (
+          isConsultationProjectOrder &&
+          sourceConsultationTask &&
+          sourceQuotation &&
+          existingTasks.some((task) => String(task._id) === String(sourceConsultationTask._id))
+        ) {
+          const transitionPatch = buildConsultationTaskProjectTransitionPatch({
+            task: sourceConsultationTask as any,
+            quotation: sourceQuotation as any,
+            projectTitle: order.consultationMeta?.projectTitle,
+            projectStartDate: order.scheduledDate,
+            projectBookingOrderId: order.orderId,
+            bookingItemId: items[0]?._id ? String(items[0]._id) : undefined,
+            requesterUid: order.customerUid,
+          });
 
-        await Task.updateOne(
-          { _id: sourceConsultationTask._id },
-          {
-            $set: transitionPatch,
-            $unset: {
-              startOtp: '',
-              journeyStarted: '',
-              onTheWayAt: '',
-              arrivedAt: '',
-              startedAt: '',
-              completedAt: '',
-              completionSubmittedAt: '',
-              completionApprovedAt: '',
-              completionProof: '',
-              completionNotes: '',
-              completionStatus: '',
-              cancelledAt: '',
-              cancelledById: '',
-              cancellationReason: '',
-              reviewAt: '',
-              firstCompletedAt: '',
+          await Task.updateOne(
+            { _id: sourceConsultationTask._id },
+            {
+              $set: transitionPatch,
+              $unset: {
+                startOtp: '',
+                journeyStarted: '',
+                onTheWayAt: '',
+                arrivedAt: '',
+                startedAt: '',
+                completedAt: '',
+                completionSubmittedAt: '',
+                completionApprovedAt: '',
+                completionProof: '',
+                completionNotes: '',
+                completionStatus: '',
+                cancelledAt: '',
+                cancelledById: '',
+                cancellationReason: '',
+                reviewAt: '',
+                firstCompletedAt: '',
+              },
             },
-          },
-        );
-        await ServiceQuotation.updateOne(
-          { _id: sourceQuotation._id },
-          {
-            $set: {
-              projectTaskId: sourceConsultationTask._id,
-              projectPaymentStatus: order.status === 'awaiting_payment' ? 'awaiting_payment' : 'paid',
-              updatedAt: new Date(),
+          );
+          await ServiceQuotation.updateOne(
+            { _id: sourceQuotation._id },
+            {
+              $set: {
+                projectTaskId: sourceConsultationTask._id,
+                projectPaymentStatus: order.status === 'awaiting_payment' ? 'awaiting_payment' : 'paid',
+                updatedAt: new Date(),
+              },
             },
-          },
-        );
-        const refreshedTasks = await Task.find({ _id: { $in: existingTaskIds } }).sort({ createdAt: 1 });
-        await BookingService.selfHealUnassignedBookNowTasks(order, items, refreshedTasks);
-        return Task.find({ _id: { $in: existingTaskIds } }).sort({ createdAt: 1 });
+          );
+          const refreshedTasks = await Task.find({ _id: { $in: existingTaskIds } }).sort({ createdAt: 1 });
+          await BookingService.selfHealUnassignedBookNowTasks(order, items, refreshedTasks);
+          return Task.find({ _id: { $in: existingTaskIds } }).sort({ createdAt: 1 });
+        }
+        await BookingService.selfHealUnassignedBookNowTasks(order, items, existingTasks);
+        return existingTasks;
       }
-      await BookingService.selfHealUnassignedBookNowTasks(order, items, existingTasks);
-      return existingTasks;
     }
 
     const lines = rawPending.map((line) => deserializePendingLine(line));
@@ -3337,6 +3652,7 @@ export class BookingService {
     for (let index = 0; index < lines.length; index += 1) {
       const line = lines[index];
       const item = items[index];
+      if (item?.packageScheduleStatus === 'pending' && !line.schedule) continue;
       if (item?.taskId) {
         const linkedTask = await Task.findById(item.taskId);
         if (linkedTask) {
@@ -3386,15 +3702,18 @@ export class BookingService {
               subcategory: line.packageSlug,
               budget: { amount: line.lineTotal, currency: 'INR', type: line.pricingUnit },
               isNegotiable: false,
-              location: applyTaskAreaToLocation({
-                type: 'Point',
-                coordinates: address.coordinates,
-                address: [address.line1, address.line2].filter(Boolean).join(', '),
-                city: address.city,
-                state: address.state,
-                pinCode: address.pinCode,
-                country: 'IN',
-              }),
+              location: applyTaskAreaToLocation(
+                {
+                  type: 'Point',
+                  coordinates: address.coordinates,
+                  address: [address.line1, address.line2].filter(Boolean).join(', '),
+                  city: address.city,
+                  state: address.state,
+                  pinCode: address.pinCode,
+                  country: 'IN',
+                },
+                { taskArea: address.line2 },
+              ),
               urgency: 'medium' as const,
               priority: 'normal' as const,
               status: 'open' as const,
@@ -3551,31 +3870,7 @@ export class BookingService {
           await Task.findByIdAndUpdate(task._id, { bookingItemId: String(item._id) });
         }
       } else {
-        const createdItem = await BookingItem.create({
-          orderId: order.orderId,
-          ...(line.skuId ? { skuId: line.skuId } : {}),
-          ...(line.variantId ? { variantId: line.variantId } : {}),
-          addonIds: line.addonIds,
-          quantity: line.quantity,
-          unitPrice: line.lineTotal / line.quantity,
-          lineTotal: line.lineTotal,
-          taskId: task._id,
-          packageGroupId: line.packageGroupId,
-          packageVisitNumber: line.packageVisitNumber,
-          packageVisitCount: line.packageVisitCount,
-          packageAllowedWeekdays: line.packageAllowedWeekdays,
-          skuSnapshot: {
-            name: line.snapshotName,
-            slug: line.packageSlug,
-            categorySlug: line.categorySlug,
-          },
-          serviceFlowType: line.serviceFlowType || order.serviceFlowType || 'standard',
-          bookingKind: line.bookingKind || order.bookingKind || 'standard',
-          serviceType: line.serviceType || order.serviceType,
-          consultationMeta: line.consultationMeta || order.consultationMeta,
-          ...bookingItemScheduleFields(line),
-        });
-        await Task.findByIdAndUpdate(task._id, { bookingItemId: String(createdItem._id) });
+        throw new ConflictError('Booking line could not be materialized');
       }
 
       // Auto-assign off the payment HTTP path — payment callback must return quickly.
@@ -3596,7 +3891,9 @@ export class BookingService {
       }
     }
 
-    order.pendingLines = undefined;
+    if (!items.some((item) => item.packageScheduleStatus === 'pending')) {
+      order.pendingLines = undefined;
+    }
     await order.save();
 
     logger.info('Book Now tasks posted after payment', {
@@ -3611,10 +3908,79 @@ export class BookingService {
     return abandonUnpaidBookingOrder(orderId, customerUid);
   }
 
+  static async getOperationsBookingPaymentLinks(params: {
+    orderId: string;
+    paymentReference: string;
+  }) {
+    const orderId = String(params.orderId || '').trim();
+    const paymentReference = String(params.paymentReference || '').trim();
+    if (!orderId || !paymentReference) {
+      throw new BadRequestError('Booking order and payment reference are required');
+    }
+    if (!paymentReference.startsWith('pay_') && !paymentReference.startsWith('escrow_')) {
+      throw new BadRequestError('Enter a Razorpay payment ID (pay_...) or Payins escrow ID (escrow_...)');
+    }
+
+    const order = await BookingOrder.findOne({ orderId }).exec();
+    if (!order) throw new NotFoundError('Booking order not found');
+    if (!order.operationsCreated) {
+      throw new BadRequestError('Payment can only be linked to operations-created bookings');
+    }
+
+    const existingEscrow = paymentReference.startsWith('pay_')
+      ? await PaymentClient.getEscrowByRazorpayPaymentId(paymentReference, order.customerUid)
+      : await PaymentClient.getEscrowByEscrowId(paymentReference, order.customerUid);
+    if (!existingEscrow) return { linkedTasks: [] };
+
+    const metadata =
+      existingEscrow.metadata && typeof existingEscrow.metadata === 'object'
+        ? existingEscrow.metadata
+        : {};
+    const linkedTaskIds = [
+      String(existingEscrow.taskId || ''),
+      ...(Array.isArray(metadata.bookNowLineItems)
+        ? metadata.bookNowLineItems.map((item: unknown) =>
+            item && typeof item === 'object'
+              ? String((item as Record<string, unknown>).taskId || '')
+              : '',
+          )
+        : []),
+    ].filter((id, index, ids) => id && ids.indexOf(id) === index);
+    const destinationTasks = await Task.find({ bookingOrderId: order.orderId })
+      .select('_id')
+      .lean();
+    const destinationTaskIds = new Set(destinationTasks.map((task) => String(task._id)));
+    const sourceFilters: Record<string, unknown>[] = [];
+    if (existingEscrow.bookingOrderId && existingEscrow.bookingOrderId !== order.orderId) {
+      sourceFilters.push({ bookingOrderId: existingEscrow.bookingOrderId });
+    }
+    const validLinkedTaskIds = linkedTaskIds.filter(
+      (id) => mongoose.isValidObjectId(id) && !destinationTaskIds.has(id),
+    );
+    if (validLinkedTaskIds.length > 0) {
+      sourceFilters.push({ _id: { $in: validLinkedTaskIds } });
+    }
+    if (sourceFilters.length === 0) return { linkedTasks: [] };
+
+    const linkedTasks = await Task.find({ $or: sourceFilters })
+      .select('_id title bookingOrderId')
+      .lean();
+    return {
+      linkedTasks: linkedTasks
+        .filter((task) => !destinationTaskIds.has(String(task._id)))
+        .map((task) => ({
+          taskId: String(task._id),
+          title: String(task.title || 'Untitled task'),
+          bookingOrderId: String(task.bookingOrderId || ''),
+        })),
+    };
+  }
+
   static async linkOperationsBookingPayment(params: {
     orderId: string;
     paymentReference: string;
     couponApplied?: boolean;
+    reassignExistingTask?: boolean;
     linkedByAdminId: string;
   }) {
     const orderId = String(params.orderId || '').trim();
@@ -3666,6 +4032,35 @@ export class BookingService {
       );
     }
     const destinationTaskIds = tasks.map((task) => String(task._id));
+    const existingEscrowMetadata =
+      existingEscrow?.metadata &&
+      typeof existingEscrow.metadata === 'object'
+        ? existingEscrow.metadata
+        : {};
+    const existingEscrowTaskIds = [
+      String(existingEscrow?.taskId || ''),
+      ...(Array.isArray(existingEscrowMetadata.bookNowLineItems)
+        ? existingEscrowMetadata.bookNowLineItems.map((item: unknown) =>
+            item && typeof item === 'object'
+              ? String((item as Record<string, unknown>).taskId || '')
+              : '',
+          )
+        : []),
+    ].filter(Boolean);
+    const existingEscrowBelongsToDestination = Boolean(
+      existingEscrow &&
+        (existingEscrow.bookingOrderId === order.orderId ||
+          existingEscrowTaskIds.some((id) => destinationTaskIds.includes(id))),
+    );
+    const paymentReferenceMatchesDestination =
+      paymentReference.startsWith('pay_') &&
+      order.razorpayPaymentId === paymentReference;
+    const destinationHasUnreferencedPaymentState = Boolean(
+      !order.paidAt &&
+        !order.paymentEscrowId &&
+        !order.razorpayOrderId &&
+        !order.razorpayPaymentId,
+    );
     const destinationHasPaymentConflict = Boolean(
       order.paidAt ||
         ['paid', 'assigning', 'assigned'].includes(order.status) ||
@@ -3687,16 +4082,22 @@ export class BookingService {
             order.customerUid,
           );
       if (
-        !destinationEscrow ||
-        destinationEscrow.escrowId === existingEscrow?.escrowId
+          Boolean(
+            destinationEscrow &&
+              existingEscrow &&
+              destinationEscrow.escrowId === existingEscrow.escrowId,
+          ) ||
+          (!destinationEscrow &&
+            (existingEscrowBelongsToDestination ||
+              paymentReferenceMatchesDestination ||
+              (paymentReference.startsWith('pay_') &&
+                destinationHasUnreferencedPaymentState)))
       ) {
-        if (destinationEscrow?.escrowId === existingEscrow?.escrowId) {
           destinationEscrow = null;
-        } else {
+      } else if (!destinationEscrow) {
           throw new ConflictError(
             'Destination booking payment could not be verified as pending for this customer and task',
           );
-        }
       } else {
         const destinationMetadata =
           destinationEscrow.metadata &&
@@ -3739,6 +4140,7 @@ export class BookingService {
       }
     }
     let sourceOrder: typeof order | null = null;
+    let sourceTasksForReassignment: Array<{ _id: unknown }> = [];
     let allowVerifiedSourceAssociation = false;
     let allowOrphanedCapturedPayment = false;
     const sourceEscrowIsPending =
@@ -3844,33 +4246,42 @@ export class BookingService {
         });
       }
       if (sourceTaskFilters.length > 0) {
-        const sourceTasks = await Task.find({ $or: sourceTaskFilters })
+        sourceTasksForReassignment = await Task.find({ $or: sourceTaskFilters })
           .select('_id')
           .lean();
-        if (sourceTasks.length > 0) {
+        if (sourceTasksForReassignment.length > 0 && !params.reassignExistingTask) {
           throw new ConflictError(
             'Original payment is still linked to an existing service task and cannot be reassigned',
           );
         }
       }
       if (sourceOrder) {
-        if (sourceEscrowIsCaptured) {
+        if (sourceEscrowIsCaptured && !params.reassignExistingTask) {
           throw new ConflictError(
             'Captured payment is still linked to an existing booking and cannot be moved',
           );
         }
         if (
           sourceOrder.customerUid !== order.customerUid ||
-          sourceOrder.paidAt ||
-          ['paid', 'assigning', 'assigned', 'cancelled', 'refunded'].includes(sourceOrder.status) ||
+          ['cancelled', 'refunded'].includes(sourceOrder.status) ||
+          (sourceEscrowIsCaptured &&
+            Math.round(Number(sourceOrder.total) * 100) !==
+              Math.round(Number(existingEscrow.amountInRupees) * 100)) ||
+          (!(sourceEscrowIsCaptured && params.reassignExistingTask) &&
+            (sourceOrder.paidAt ||
+              ['paid', 'assigning', 'assigned'].includes(sourceOrder.status))) ||
           (sourceOrder.paymentEscrowId &&
             sourceOrder.paymentEscrowId !== existingEscrow.escrowId)
         ) {
           throw new ConflictError(
-            'Pending payment can only be moved from an unpaid booking with the same customer',
+            'Payment can only be moved from a matching booking for the same customer',
           );
         }
         allowVerifiedSourceAssociation = true;
+        allowOrphanedCapturedPayment =
+          sourceEscrowIsCaptured &&
+          params.reassignExistingTask === true &&
+          sourceTasksForReassignment.length > 0;
       } else {
         const hasMissingSourceBooking =
           Boolean(
@@ -3897,7 +4308,9 @@ export class BookingService {
 
     if (paymentReference.startsWith('escrow_') || existingEscrow) {
       const linkedEscrow = await PaymentClient.linkExistingOperationsBookingEscrow({
-        escrowId: existingEscrow?.escrowId || paymentReference,
+        escrowId: paymentReference.startsWith('pay_')
+          ? paymentReference
+          : existingEscrow?.escrowId || paymentReference,
         taskId: String(tasks[0]._id),
         bookingOrderId: order.orderId,
         posterUid: order.customerUid,
@@ -3922,10 +4335,19 @@ export class BookingService {
           {
             _id: sourceOrder._id,
             customerUid: order.customerUid,
-            total: sourceOrder.total,
-            status: { $nin: ['paid', 'assigning', 'assigned', 'cancelled', 'refunded'] },
+            ...(sourceEscrowIsCaptured
+              ? {
+                  paymentEscrowId: existingEscrow.escrowId,
+                  status: { $nin: ['cancelled', 'refunded'] },
+                }
+              : {
+                  total: sourceOrder.total,
+                  status: { $nin: ['paid', 'assigning', 'assigned', 'cancelled', 'refunded'] },
+                }),
             $and: [
-              { $or: [{ paidAt: { $exists: false } }, { paidAt: null }] },
+              ...(sourceEscrowIsCaptured
+                ? []
+                : [{ $or: [{ paidAt: { $exists: false } }, { paidAt: null }] }]),
               {
                 $or: [
                   { paymentEscrowId: existingEscrow.escrowId },
@@ -3936,8 +4358,15 @@ export class BookingService {
             ],
           },
           {
-            $unset: { paymentEscrowId: 1, razorpayOrderId: 1 },
-            ...(sourceOrder.status === 'payment_processing'
+            $unset: {
+              paymentEscrowId: 1,
+              razorpayOrderId: 1,
+              razorpayPaymentId: 1,
+              paymentStatus: 1,
+              escrowStatus: 1,
+              ...(sourceEscrowIsCaptured ? { paidAt: 1 } : {}),
+            },
+            ...(sourceEscrowIsCaptured || sourceOrder.status === 'payment_processing'
               ? { $set: { status: 'awaiting_payment' } }
               : {}),
           },
@@ -3945,6 +4374,17 @@ export class BookingService {
         if (detachResult.matchedCount !== 1) {
           throw new ConflictError(
             'Original booking changed during reassignment; refresh before retrying',
+          );
+        }
+      }
+      if (sourceEscrowIsCaptured && params.reassignExistingTask) {
+        const sourceTaskIds = sourceTasksForReassignment
+          .map((task) => String(task._id))
+          .filter((taskId) => !destinationTaskIds.includes(taskId));
+        if (sourceTaskIds.length > 0) {
+          await Task.updateMany(
+            { _id: { $in: sourceTaskIds }, operationsCreated: true },
+            { $set: { operationsPaymentStatus: 'pending' } },
           );
         }
       }
@@ -4132,6 +4572,8 @@ export class BookingService {
       lng?: number;
       preferredHelperGender?: 'any' | 'male' | 'female';
       requiredPartnerCategory?: string;
+      categorySlug?: string;
+      skuSlug?: string;
     },
   ) {
     const durationMinutes =
@@ -4140,6 +4582,27 @@ export class BookingService {
         : 30;
     const lat = Number(opts?.lat);
     const lng = Number(opts?.lng);
+    let requiredPartnerCategory = opts?.requiredPartnerCategory;
+    if (opts?.skuSlug) {
+      if (!opts.categorySlug) {
+        throw new BadRequestError('categorySlug is required for package availability');
+      }
+      const { sku, content } = await CatalogService.getSkuDetail(
+        opts.skuSlug,
+        opts.categorySlug,
+      );
+      if (Number(content?.packageConfig?.visitCount || 1) <= 1) {
+        throw new BadRequestError('This service is not configured as a maintenance package');
+      }
+      requiredPartnerCategory =
+        String(sku.partnerCategoryId || sku.taskCategory || '').trim().toLowerCase() ||
+        undefined;
+      if (!requiredPartnerCategory) {
+        throw new BadRequestError(
+          'This maintenance package is not linked to an operational service category',
+        );
+      }
+    }
     const hourlySlotSettings =
       opts?.availabilityMode === 'hourly'
         ? await HourlyHelperLocationAvailabilityService.getSlotSettingsForAddress({
@@ -4167,7 +4630,7 @@ export class BookingService {
     }
     const shouldCalculatePartnerCapacity =
       opts?.availabilityMode === 'hourly' ||
-      opts?.requiredPartnerCategory === DAILY_LABOUR_CATEGORY.partnerCategory;
+      Boolean(requiredPartnerCategory);
     const hourlyEligibleHelpersPromise =
       shouldCalculatePartnerCapacity &&
       opts?.availabilityMode === 'hourly' &&
@@ -4193,7 +4656,7 @@ export class BookingService {
             lng: Number.isFinite(lng) ? lng : undefined,
             hourlyHelper: opts?.availabilityMode === 'hourly',
             preferredHelperGender: opts?.preferredHelperGender,
-            requiredPartnerCategory: opts?.requiredPartnerCategory,
+            requiredPartnerCategory,
             eligibleHourlyHelpers,
           });
         })()
@@ -4492,8 +4955,13 @@ export class BookingService {
     if (initialOrder.customerUid !== customerUid) throw new ForbiddenError('Not your booking');
 
     const initialItems = await BookingItem.find({ orderId, status: { $ne: 'cancelled' } })
-      .select('taskId skuSnapshot durationMinutes')
+      .select('taskId skuSnapshot durationMinutes packageGroupId')
       .lean();
+    if (initialItems.some((item) => Boolean(item.packageGroupId))) {
+      throw new BadRequestError(
+        'Maintenance package visits must be rescheduled individually.',
+      );
+    }
     const hourly = initialItems.some(isHourlyBookingItem);
     if (hourly && initialItems.length > 1) {
       throw new BadRequestError('Multi-day Hourly bookings cannot be rescheduled yet. Please contact support.');
@@ -4827,6 +5295,55 @@ export class BookingService {
       });
     }
 
+    if (order.status === 'cancelled' && order.cancellationReason === 'Payment not completed') {
+      if (order.paymentStatus === 'captured' || order.paidAt) {
+        const existingItems = await BookingItem.find({ orderId }).select('taskId').lean();
+        const taskIds = existingItems.map((item) => item.taskId).filter(Boolean);
+        const tasks = taskIds.length ? await Task.find({ _id: { $in: taskIds } }).lean() : [];
+        return { success: true, alreadyConfirmed: true, order, tasks };
+      }
+
+      const escrow = await PaymentClient.getEscrowByBookingOrderId(orderId, customerUid);
+      if (!escrow) {
+        throw new ServiceUnavailableError(
+          'Payment status could not be verified. Booking details have been retained.',
+        );
+      }
+      const escrowOrderId = String(escrow.razorpayOrderId || '').trim();
+      const expectedAmountPaise = Math.round(Number(order.total) * 100);
+      const escrowAmountPaise = Number(escrow.amount);
+      if (
+        String(escrow.bookingOrderId || '').trim() !== orderId ||
+        !order.razorpayOrderId ||
+        escrowOrderId !== order.razorpayOrderId ||
+        String(escrow.currency || '').toUpperCase() !== 'INR' ||
+        !Number.isSafeInteger(expectedAmountPaise) ||
+        !Number.isSafeInteger(escrowAmountPaise) ||
+        escrowAmountPaise !== expectedAmountPaise
+      ) {
+        throw new ConflictError('Payment details do not match this booking');
+      }
+      const escrowStatus = String(escrow.status || '').toLowerCase();
+      const paymentStatus = String(escrow.paymentStatus || '').toLowerCase();
+      if (
+        paymentStatus !== 'captured' ||
+        !['held', 'completed', 'released'].includes(escrowStatus)
+      ) {
+        throw new ServiceUnavailableError('Payment is not confirmed yet. Please try again shortly.');
+      }
+      const razorpayPaymentId = String(escrow.razorpayPaymentId || '').trim();
+      if (!razorpayPaymentId) {
+        throw new ServiceUnavailableError('Captured payment details are not available yet.');
+      }
+      return this.onPaymentCaptured({
+        bookingOrderId: orderId,
+        escrowId: String(escrow.escrowId || order.paymentEscrowId || ''),
+        razorpayOrderId: escrowOrderId,
+        razorpayPaymentId,
+        taskId: pendingBookNowTaskId(orderId),
+      });
+    }
+
     if (order.status !== 'awaiting_payment') {
       if (order.pendingLines?.length) {
         await this.materializeBookingTasks(order);
@@ -4951,6 +5468,504 @@ export class BookingService {
     };
   }
 
+  static async listMaintenancePackagesForCustomer(customerUid: string) {
+    const orders = await BookingOrder.find({
+      customerUid,
+      status: { $in: ['paid', 'assigning', 'assigned'] },
+      isDeletedByCustomer: { $ne: true },
+      isDeletedBySupport: { $ne: true },
+    })
+      .select('orderId createdAt address status')
+      .sort({ createdAt: -1 })
+      .lean();
+    if (!orders.length) return [];
+
+    const orderById = new Map(orders.map((order) => [order.orderId, order]));
+    const items = await BookingItem.find({
+      orderId: { $in: orders.map((order) => order.orderId) },
+      packageGroupId: { $type: 'string' },
+      status: { $ne: 'cancelled' },
+    })
+      .sort({ orderId: 1, packageVisitNumber: 1 })
+      .lean();
+    const taskIds = items.map((item) => item.taskId).filter(Boolean);
+    const tasks = taskIds.length
+      ? await Task.find({ _id: { $in: taskIds } })
+          .select('_id status startedAt journeyStarted onTheWayAt arrivedAt')
+          .lean()
+      : [];
+    const taskById = new Map(tasks.map((task) => [String(task._id), task]));
+    const groups = new Map<string, typeof items>();
+
+    for (const item of items) {
+      const key = `${item.orderId}::${item.packageGroupId}`;
+      const group = groups.get(key) || [];
+      group.push(item);
+      groups.set(key, group);
+    }
+
+    return [...groups.entries()].map(([key, visits]) => {
+      const first = visits[0];
+      const order = orderById.get(first.orderId);
+      const totalVisits = Number(first.packageVisitCount || visits.length);
+      const completedVisits = visits.filter((visit) => {
+        const task = visit.taskId ? taskById.get(String(visit.taskId)) : undefined;
+        return visit.packageScheduleStatus === 'completed' ||
+          String(task?.status || '').toLowerCase() === 'completed';
+      }).length;
+      const expiresAt = first.packageExpiresAt || null;
+      const isExpired = Boolean(
+        expiresAt &&
+          (formatScheduleDateKey(expiresAt) || '') <
+            (formatScheduleDateKey(new Date()) || ''),
+      );
+      const firstVisit = visits.find((visit) => visit.packageVisitNumber === 1);
+      const firstVisitTask = firstVisit?.taskId
+        ? taskById.get(String(firstVisit.taskId))
+        : undefined;
+      const canCancel =
+        !isExpired &&
+        completedVisits === 0 &&
+        Boolean(firstVisitTask) &&
+        (firstVisitTask?.status === 'open' || firstVisitTask?.status === 'assigned') &&
+        !(
+          firstVisitTask?.startedAt ||
+          firstVisitTask?.journeyStarted?.at ||
+          firstVisitTask?.onTheWayAt ||
+          firstVisitTask?.arrivedAt
+        );
+      return {
+        id: key,
+        orderId: first.orderId,
+        packageGroupId: first.packageGroupId,
+        name: first.skuSnapshot?.name || 'Maintenance package',
+        categorySlug: first.skuSnapshot?.categorySlug || '',
+        skuSlug: first.skuSnapshot?.slug || '',
+        schedulingPlanId: first.packageSchedulingPlanId || null,
+        allowedWeekdays: first.packageAllowedWeekdays || [],
+        minimumGapDays: Number(first.packageMinimumGapDays || 0),
+        totalVisits,
+        completedVisits,
+        remainingVisits: Math.max(0, totalVisits - completedVisits),
+        pendingSchedulingVisits: visits.filter(
+          (visit) => visit.packageScheduleStatus === 'pending',
+        ).length,
+        expiresAt,
+        isExpired,
+        status:
+          completedVisits >= totalVisits
+            ? 'completed'
+            : isExpired
+              ? 'expired'
+              : 'active',
+        canCancel,
+        purchasedAt: order?.createdAt || first.createdAt,
+        location: order
+          ? {
+              city: order.address.city,
+              area: resolveBookingAreaForCapacity(order.address),
+              serviceAddress: order.address.line1,
+              state: order.address.state,
+              lat: Array.isArray(order.address.coordinates)
+                ? order.address.coordinates[1]
+                : undefined,
+              lng: Array.isArray(order.address.coordinates)
+                ? order.address.coordinates[0]
+                : undefined,
+            }
+          : null,
+        visits: visits.map((visit) => {
+          const task = visit.taskId ? taskById.get(String(visit.taskId)) : undefined;
+          const taskStatus = String(task?.status || '').toLowerCase();
+          return {
+            itemId: String(visit._id),
+            visitNumber: visit.packageVisitNumber || 0,
+            status:
+              visit.packageScheduleStatus === 'completed' || taskStatus === 'completed'
+                ? 'completed'
+                : visit.packageScheduleStatus || (visit.scheduledDate ? 'scheduled' : 'pending'),
+            scheduledDate: visit.scheduledDate || null,
+            scheduledTimeStart: visit.scheduledTimeStart || null,
+            scheduledTimeEnd: visit.scheduledTimeEnd || null,
+            taskId: visit.taskId ? String(visit.taskId) : null,
+            taskStatus: task ? taskStatus : null,
+            durationMinutes: visit.durationMinutes || 0,
+          };
+        }),
+      };
+    });
+  }
+
+  static async scheduleMaintenancePackageVisit(params: {
+    orderId: string;
+    itemId: string;
+    customerUid: string;
+    scheduledDate: string;
+    scheduledTimeStart: string;
+    scheduledTimeEnd?: string;
+    timeSlot?: BookNowTimeBucket;
+  }) {
+    const order = await BookingOrder.findOne({
+      orderId: params.orderId,
+      customerUid: params.customerUid,
+      isDeletedByCustomer: { $ne: true },
+      isDeletedBySupport: { $ne: true },
+    });
+    if (!order) throw new NotFoundError('Maintenance package not found');
+    if (!['paid', 'assigning', 'assigned'].includes(order.status)) {
+      throw new BadRequestError('Payment must be complete before scheduling package visits');
+    }
+    if (!mongoose.Types.ObjectId.isValid(params.itemId)) {
+      throw new BadRequestError('Invalid package visit');
+    }
+
+    const item = await BookingItem.findOne({
+      _id: params.itemId,
+      orderId: order.orderId,
+      packageGroupId: { $type: 'string' },
+      status: { $ne: 'cancelled' },
+    });
+    if (!item) throw new NotFoundError('Package visit not found');
+    if (item.taskId || item.packageScheduleStatus === 'scheduled' || item.packageScheduleStatus === 'completed') {
+      throw new ConflictError('This package visit is already scheduled');
+    }
+    if (item.packageScheduleStatus !== 'pending') {
+      throw new BadRequestError('This visit is not available for scheduling');
+    }
+
+    const scheduledDate = String(params.scheduledDate || '').trim();
+    const scheduledTimeStart = String(params.scheduledTimeStart || '').trim();
+    const schedule = resolveBookNowLineSchedule({
+      lineSchedule: {
+        scheduledDate,
+        scheduledTimeStart,
+        scheduledTimeEnd: params.scheduledTimeEnd,
+        timeSlot: params.timeSlot,
+        durationMinutes: item.durationMinutes,
+      },
+      catalogDurationMinutes: Number(item.durationMinutes || 60),
+    });
+    if (!schedule || !isCompleteResolvedBookNowSchedule(schedule)) {
+      throw new BadRequestError('Choose a valid date and time for this visit');
+    }
+
+    const visitDayKey = schedule.scheduledDate;
+    const today = formatScheduleDateKey(new Date());
+    const expiresDay = item.packageExpiresAt
+      ? formatScheduleDateKey(item.packageExpiresAt)
+      : null;
+    if (!today || visitDayKey < today || (expiresDay && visitDayKey > expiresDay)) {
+      throw new BadRequestError('This visit must be scheduled before package expiry');
+    }
+    const dayNumber = (dateKey: string) => {
+      const [year, month, day] = dateKey.split('-').map(Number);
+      return Date.UTC(year, month - 1, day);
+    };
+    const weekday = new Date(dayNumber(visitDayKey)).getUTCDay();
+    if (!item.packageAllowedWeekdays?.includes(weekday)) {
+      throw new BadRequestError('This date is not allowed by the selected package plan');
+    }
+
+    const siblings = await BookingItem.find({
+      orderId: order.orderId,
+      packageGroupId: item.packageGroupId,
+      status: { $ne: 'cancelled' },
+      _id: { $ne: item._id },
+      scheduledDate: { $exists: true },
+    }).select('scheduledDate');
+    const minimumGapDays = Number(item.packageMinimumGapDays || 0);
+    if (
+      siblings.some((sibling) => {
+        if (!sibling.scheduledDate) return false;
+        const siblingKey = formatScheduleDateKey(sibling.scheduledDate);
+        return siblingKey !== null &&
+          Math.abs(dayNumber(visitDayKey) - dayNumber(siblingKey)) <
+            minimumGapDays * 86400000;
+      })
+    ) {
+      throw new BadRequestError('This visit does not meet the minimum gap between visits');
+    }
+
+    const packageCategorySlug = String(item.skuSnapshot?.categorySlug || '').trim();
+    const packageSkuSlug = String(item.skuSnapshot?.slug || '').trim();
+    if (!packageCategorySlug || !packageSkuSlug) {
+      throw new BadRequestError(
+        'This package is not linked to a service, so availability cannot be checked',
+      );
+    }
+    const packageService = await CatalogService.getSkuDetail(
+      packageSkuSlug,
+      packageCategorySlug,
+    );
+    const requiredPartnerCategory = String(
+      packageService.sku.partnerCategoryId || packageService.sku.taskCategory || '',
+    ).trim().toLowerCase();
+    if (!requiredPartnerCategory) {
+      throw new BadRequestError(
+        'This package is not linked to an operational service category',
+      );
+    }
+
+    try {
+      await assertBookNowSlotAvailable({
+        date: visitDayKey,
+        city: order.address.city,
+        scheduledTimeStart: schedule.scheduledTimeStart,
+        durationMinutes: schedule.durationMinutes,
+        availabilityMode: 'standard',
+        excludeOrderId: order.orderId,
+        area: resolveBookingAreaForCapacity(order.address),
+        lat: Array.isArray(order.address.coordinates) ? order.address.coordinates[1] : undefined,
+        lng: Array.isArray(order.address.coordinates) ? order.address.coordinates[0] : undefined,
+        requiredPartnerCategory,
+      });
+    } catch (error) {
+      if (error instanceof Error && error.message === 'SLOT_UNAVAILABLE') {
+        throw new BadRequestError('No helper is available for this visit time. Choose another slot.');
+      }
+      if (error instanceof Error && error.message === 'SLOT_TOO_SOON') {
+        throw new BadRequestError('That time has already passed. Choose a later time.');
+      }
+      throw error;
+    }
+
+    const lineIndex = Number(item.checkoutLineIndex);
+    const pendingLines = (order.pendingLines || []) as PendingBookingLine[];
+    const pendingLine = pendingLines.find((line, index) =>
+      Number.isInteger(lineIndex) ? index === lineIndex : line.packageVisitNumber === item.packageVisitNumber,
+    );
+    if (!pendingLine) throw new ConflictError('Package visit scheduling data is unavailable');
+    if (pendingLine.scheduledDate) {
+      throw new ConflictError('This package visit has already been scheduled');
+    }
+
+    Object.assign(item, scheduleFieldsFromResolved(schedule));
+    item.packageScheduleStatus = 'scheduled';
+    await item.save();
+
+    pendingLines.splice(pendingLines.indexOf(pendingLine), 1, {
+      ...pendingLine,
+      scheduledDate: schedule.scheduledDate,
+      scheduledTimeStart: schedule.scheduledTimeStart,
+      scheduledTimeEnd: schedule.scheduledTimeEnd,
+      timeSlot: schedule.timeSlot,
+    });
+    order.pendingLines = pendingLines as unknown as Record<string, unknown>[];
+    await order.save();
+
+    const tasks = await this.materializeBookingTasks(order);
+    const refreshed = await BookingItem.find({ orderId: order.orderId }).sort({
+      packageGroupId: 1,
+      packageVisitNumber: 1,
+    });
+    return {
+      package: await this.listMaintenancePackagesForCustomer(params.customerUid),
+      visits: refreshed,
+      task: tasks.find((task) => String(task.bookingItemId || '') === String(item._id)) || null,
+    };
+  }
+
+  static async rescheduleMaintenancePackageVisit(params: {
+    orderId: string;
+    itemId: string;
+    customerUid: string;
+    scheduledDate: string;
+    scheduledTimeStart: string;
+    scheduledTimeEnd?: string;
+    timeSlot?: BookNowTimeBucket;
+    reason?: string;
+  }) {
+    const order = await BookingOrder.findOne({
+      orderId: params.orderId,
+      customerUid: params.customerUid,
+      isDeletedByCustomer: { $ne: true },
+      isDeletedBySupport: { $ne: true },
+    });
+    if (!order) throw new NotFoundError('Maintenance package not found');
+    if (!['paid', 'assigning', 'assigned'].includes(String(order.status || '').toLowerCase())) {
+      throw new BadRequestError('This package visit cannot be rescheduled');
+    }
+    if (!mongoose.Types.ObjectId.isValid(params.itemId)) {
+      throw new BadRequestError('Invalid package visit');
+    }
+
+    const item = await BookingItem.findOne({
+      _id: params.itemId,
+      orderId: order.orderId,
+      packageGroupId: { $type: 'string' },
+      status: { $ne: 'cancelled' },
+    });
+    if (!item) throw new NotFoundError('Package visit not found');
+    if (item.packageScheduleStatus === 'completed') {
+      throw new BadRequestError('Completed package visits cannot be rescheduled');
+    }
+    if (!item.scheduledDate || item.packageScheduleStatus !== 'scheduled') {
+      throw new BadRequestError('Only scheduled package visits can be rescheduled');
+    }
+
+    const task = item.taskId
+      ? await Task.findById(item.taskId).select(
+          'status executionPhase startedAt arrivedAt assigneeUid assigneeId',
+        )
+      : null;
+    if (
+      task &&
+      (['completed', 'cancelled'].includes(String(task.status || '').toLowerCase()) ||
+        ['started', 'arrived'].includes(String(task.executionPhase || '').toLowerCase()) ||
+        task.startedAt ||
+        task.arrivedAt)
+    ) {
+      throw new BadRequestError('This visit can no longer be rescheduled');
+    }
+
+    const scheduledAt = resolveScheduledAt({
+      scheduledDate: item.scheduledDate,
+      scheduledTimeStart: item.scheduledTimeStart,
+    });
+    const cutoffHours = Number(item.packageReschedulingCutoffHours || 24);
+    if (
+      scheduledAt &&
+      scheduledAt.getTime() - Date.now() < cutoffHours * 60 * 60 * 1000
+    ) {
+      throw new BadRequestError(
+        `Rescheduling closes ${cutoffHours} hours before the appointment`,
+      );
+    }
+
+    const scheduledDate = String(params.scheduledDate || '').trim();
+    const scheduledTimeStart = String(params.scheduledTimeStart || '').trim();
+    const schedule = resolveBookNowLineSchedule({
+      lineSchedule: {
+        scheduledDate,
+        scheduledTimeStart,
+        scheduledTimeEnd: params.scheduledTimeEnd,
+        timeSlot: params.timeSlot,
+        durationMinutes: item.durationMinutes,
+      },
+      catalogDurationMinutes: Number(item.durationMinutes || 60),
+    });
+    if (!schedule || !isCompleteResolvedBookNowSchedule(schedule)) {
+      throw new BadRequestError('Choose a valid date and time for this visit');
+    }
+
+    const visitDayKey = schedule.scheduledDate;
+    const today = formatScheduleDateKey(new Date());
+    const expiresDay = item.packageExpiresAt
+      ? formatScheduleDateKey(item.packageExpiresAt)
+      : null;
+    if (!today || visitDayKey < today || (expiresDay && visitDayKey > expiresDay)) {
+      throw new BadRequestError('This visit must be rescheduled within package validity');
+    }
+    const dayNumber = (dateKey: string) => {
+      const [year, month, day] = dateKey.split('-').map(Number);
+      return Date.UTC(year, month - 1, day);
+    };
+    const weekday = new Date(dayNumber(visitDayKey)).getUTCDay();
+    if (!item.packageAllowedWeekdays?.includes(weekday)) {
+      throw new BadRequestError('This date is not allowed by the selected package plan');
+    }
+
+    const siblings = await BookingItem.find({
+      orderId: order.orderId,
+      packageGroupId: item.packageGroupId,
+      status: { $ne: 'cancelled' },
+      _id: { $ne: item._id },
+      scheduledDate: { $exists: true },
+    }).select('scheduledDate');
+    const minimumGapDays = Number(item.packageMinimumGapDays || 0);
+    if (
+      siblings.some((sibling) => {
+        if (!sibling.scheduledDate) return false;
+        const siblingKey = formatScheduleDateKey(sibling.scheduledDate);
+        return siblingKey !== null &&
+          Math.abs(dayNumber(visitDayKey) - dayNumber(siblingKey)) <
+            minimumGapDays * 86400000;
+      })
+    ) {
+      throw new BadRequestError('This visit does not meet the minimum gap between visits');
+    }
+
+    try {
+      await assertRescheduleSlotAvailable({
+        date: visitDayKey,
+        city: order.address.city,
+        scheduledTimeStart: schedule.scheduledTimeStart,
+        timeSlot: schedule.timeSlot,
+        durationMinutes: schedule.durationMinutes,
+        availabilityMode: 'standard',
+        excludeOrderId: order.orderId,
+        excludeTaskIds: item.taskId ? [String(item.taskId)] : [],
+        area: resolveBookingAreaForCapacity(order.address),
+        lat: Array.isArray(order.address.coordinates) ? order.address.coordinates[1] : undefined,
+        lng: Array.isArray(order.address.coordinates) ? order.address.coordinates[0] : undefined,
+        requiredPartnerUid: item.packageSamePartnerPreference && task?.assigneeUid
+          ? String(task.assigneeUid)
+          : undefined,
+        preferredHelperGender: order.preferredHelperGender,
+      });
+    } catch (error) {
+      if (error instanceof Error && error.message === 'SLOT_UNAVAILABLE') {
+        throw new BadRequestError('No helper is available for this visit time');
+      }
+      if (error instanceof Error && error.message === 'SLOT_TOO_SOON') {
+        throw new BadRequestError('That time has already passed');
+      }
+      throw error;
+    }
+
+    const previousSchedule = {
+      scheduledDate: item.scheduledDate,
+      scheduledTimeStart: item.scheduledTimeStart,
+      scheduledTimeEnd: item.scheduledTimeEnd,
+      timeSlot: item.timeSlot,
+    };
+    const nextSchedule = {
+      scheduledDate: schedule.scheduledDateValue,
+      scheduledTimeStart: schedule.scheduledTimeStart,
+      scheduledTimeEnd: schedule.scheduledTimeEnd,
+      timeSlot: schedule.timeSlot,
+    };
+    const lastRescheduledAt = new Date();
+    Object.assign(item, scheduleFieldsFromResolved(schedule));
+    item.rescheduleCount = Number(item.rescheduleCount || 0) + 1;
+    item.lastRescheduledAt = lastRescheduledAt;
+    item.rescheduleHistory = [
+      ...(item.rescheduleHistory || []),
+      buildRescheduleHistoryEntry({
+        previous: previousSchedule,
+        next: nextSchedule,
+        rescheduledAt: lastRescheduledAt,
+        rescheduledBy: params.customerUid,
+        actorRole: 'customer',
+        reason: params.reason,
+      }),
+    ];
+    await item.save();
+
+    if (item.taskId) {
+      await Task.updateOne(
+        { _id: item.taskId },
+        {
+          $set: {
+            ...scheduleFieldsFromResolved(schedule),
+            dateOption: 'on-date',
+            lastRescheduledAt,
+            executionPhase: 'assigned',
+            executionPhaseUpdatedAt: lastRescheduledAt,
+          },
+          $unset: { startOtp: 1, journeyStarted: 1, onTheWayAt: 1, arrivedAt: 1 },
+          $inc: { rescheduleCount: 1 },
+        },
+      );
+    }
+
+    const packageData = await this.listMaintenancePackagesForCustomer(params.customerUid);
+    return {
+      package: packageData,
+      visit: await BookingItem.findById(item._id),
+    };
+  }
+
   static async onPaymentCaptured(params: {
     bookingOrderId: string;
     escrowId: string;
@@ -4958,10 +5973,143 @@ export class BookingService {
     taskId: string;
     razorpayPaymentId?: string;
   }) {
-    const order = await BookingOrder.findOne({ orderId: params.bookingOrderId });
+    let order = await BookingOrder.findOne({ orderId: params.bookingOrderId });
     if (!order) {
       logger.warn('Payment captured for unknown booking', params);
       return { success: false, error: 'Booking not found' };
+    }
+    let duplicateCapture = ['payment_processing', 'paid', 'assigning', 'assigned'].includes(
+      order.status,
+    );
+
+    if (order.paymentEscrowId && order.paymentEscrowId !== params.escrowId) {
+      throw new ConflictError('Payment escrow does not match this booking');
+    }
+    if (order.razorpayOrderId && order.razorpayOrderId !== params.razorpayOrderId) {
+      throw new ConflictError('Razorpay order does not match this booking');
+    }
+    if (
+      order.razorpayPaymentId &&
+      params.razorpayPaymentId &&
+      order.razorpayPaymentId !== params.razorpayPaymentId
+    ) {
+      throw new ConflictError('Razorpay payment does not match this booking');
+    }
+
+    const capturedFields = {
+      paymentEscrowId: params.escrowId,
+      razorpayOrderId: params.razorpayOrderId,
+      ...(params.razorpayPaymentId ? { razorpayPaymentId: params.razorpayPaymentId } : {}),
+      paymentStatus: 'captured',
+      escrowStatus: 'held',
+      paidAt: order.paidAt || new Date(),
+    };
+    const recoverableUnpaidCancellation =
+      order.status === 'cancelled' &&
+      order.cancellationReason === 'Payment not completed' &&
+      !order.paidAt &&
+      order.paymentStatus !== 'captured';
+
+    if (order.status === 'awaiting_payment' || recoverableUnpaidCancellation) {
+      const captureFilter: Record<string, unknown> = {
+        orderId: order.orderId,
+        status: order.status,
+        paidAt: { $exists: false },
+        paymentStatus: { $ne: 'captured' },
+      };
+      if (recoverableUnpaidCancellation) {
+        captureFilter.cancellationReason = 'Payment not completed';
+      }
+
+      const capturedOrder = await BookingOrder.findOneAndUpdate(
+        captureFilter,
+        {
+          $set: { ...capturedFields, status: 'payment_processing' },
+          ...(recoverableUnpaidCancellation
+            ? { $unset: { cancelledAt: 1, cancellationReason: 1 } }
+            : {}),
+        },
+        { new: true },
+      );
+      if (capturedOrder) {
+        order = capturedOrder;
+      } else {
+        let latestOrder = await BookingOrder.findOne({ orderId: order.orderId });
+        if (!latestOrder) {
+          return { success: false, error: 'Booking not found' };
+        }
+        let claimedConcurrentRecovery = false;
+        if (
+          latestOrder.status === 'cancelled' &&
+          latestOrder.cancellationReason === 'Payment not completed' &&
+          !latestOrder.paidAt &&
+          latestOrder.paymentStatus !== 'captured'
+        ) {
+          const recoveredOrder = await BookingOrder.findOneAndUpdate(
+            {
+              orderId: order.orderId,
+              status: 'cancelled',
+              cancellationReason: 'Payment not completed',
+              paidAt: { $exists: false },
+              paymentStatus: { $ne: 'captured' },
+            },
+            {
+              $set: { ...capturedFields, status: 'payment_processing' },
+              $unset: { cancelledAt: 1, cancellationReason: 1 },
+            },
+            { new: true },
+          );
+          if (recoveredOrder) {
+            order = recoveredOrder;
+            claimedConcurrentRecovery = true;
+          } else {
+            latestOrder = await BookingOrder.findOne({ orderId: order.orderId });
+            if (!latestOrder) return { success: false, error: 'Booking not found' };
+          }
+        }
+        if (
+          latestOrder.status === 'cancelled' &&
+          (latestOrder.paymentStatus === 'captured' || latestOrder.paidAt)
+        ) {
+          return { success: true, duplicate: true, cancelled: true, order: latestOrder, tasks: [] };
+        }
+        if (!claimedConcurrentRecovery) {
+          if (
+            !['payment_processing', 'paid', 'assigning', 'assigned'].includes(latestOrder.status)
+          ) {
+            throw new ConflictError('Booking state does not allow payment capture');
+          }
+          order = latestOrder;
+          duplicateCapture = true;
+        }
+      }
+    } else if (['payment_processing', 'paid', 'assigning', 'assigned'].includes(order.status)) {
+      const capturedOrder = await BookingOrder.findOneAndUpdate(
+        { orderId: order.orderId, status: order.status },
+        { $set: capturedFields },
+        { new: true },
+      );
+      if (capturedOrder) {
+        order = capturedOrder;
+      } else {
+        const latestOrder = await BookingOrder.findOne({ orderId: order.orderId });
+        if (!latestOrder) return { success: false, error: 'Booking not found' };
+        if (
+          latestOrder.status === 'cancelled' &&
+          (latestOrder.paymentStatus === 'captured' || latestOrder.paidAt)
+        ) {
+          return { success: true, duplicate: true, cancelled: true, order: latestOrder, tasks: [] };
+        }
+        throw new ConflictError('Booking state changed while payment capture was processed');
+      }
+      duplicateCapture = true;
+    } else if (
+      order.status === 'cancelled' &&
+      (order.paymentStatus === 'captured' || order.paidAt)
+    ) {
+      return { success: true, duplicate: true, cancelled: true, order, tasks: [] };
+    } else {
+      throw new ConflictError('Booking state does not allow payment capture');
     }
 
     if (
@@ -5005,7 +6153,17 @@ export class BookingService {
       const existingItems = await BookingItem.find({ orderId: order.orderId }).select('taskId skuSnapshot').lean();
       const taskIds = existingItems.map((i) => i.taskId).filter(Boolean);
       const existingTasks = taskIds.length ? await Task.find({ _id: { $in: taskIds } }).lean() : [];
-      if (order.status === 'payment_processing' && existingTasks.length === existingItems.length) {
+      if (
+        !order.pendingLines?.length &&
+        (!existingItems.length || existingTasks.length < existingItems.length)
+      ) {
+        throw new ConflictError('Captured payment has incomplete booking data and cannot be confirmed');
+      }
+      if (
+        order.status === 'payment_processing' &&
+        existingItems.length > 0 &&
+        existingTasks.length === existingItems.length
+      ) {
         order.status =
           existingTasks.length > 0 && existingTasks.every((task) => Boolean(task.assigneeUid))
             ? 'assigned'
@@ -5023,6 +6181,15 @@ export class BookingService {
       }
       const primaryTaskId = existingTasks[0] ? String(existingTasks[0]._id) : params.taskId;
       const targetEscrowId = params.escrowId || order.paymentEscrowId;
+
+      if (!duplicateCapture) {
+        logger.info('Book Now order marked paid', {
+          orderId: order.orderId,
+          status: order.status,
+          taskId: primaryTaskId,
+          taskCount: existingTasks.length,
+        });
+      }
 
       if (targetEscrowId && primaryTaskId && !primaryTaskId.startsWith('booknow-pending-')) {
         try {
@@ -5078,80 +6245,14 @@ export class BookingService {
         }
       }
 
-      return { success: true, duplicate: true, order, tasks: existingTasks };
+      return {
+        success: true,
+        ...(duplicateCapture ? { duplicate: true } : {}),
+        order,
+        tasks: existingTasks,
+      };
     }
-
-    // Materialize tasks first — never leave order as `assigning` with no Task rows
-    // (My Orders lists Tasks, not BookingOrders).
-    order.paymentEscrowId = params.escrowId;
-    order.razorpayOrderId = params.razorpayOrderId;
-    if (params.razorpayPaymentId) {
-      order.razorpayPaymentId = params.razorpayPaymentId;
-    }
-    order.paymentStatus = 'captured';
-    order.escrowStatus = 'held';
-    order.paidAt = new Date();
-    order.status = 'payment_processing';
-    await order.save();
-    const tasks = await this.materializeBookingTasks(order);
-
-    const expectedTaskCount = await BookingItem.countDocuments({ orderId: order.orderId });
-    const allTasksMaterialized = expectedTaskCount > 0 && tasks.length === expectedTaskCount;
-    const autoAssigned = allTasksMaterialized && tasks.every((task) => Boolean(task.assigneeUid));
-    if (allTasksMaterialized) {
-      order.status = autoAssigned ? 'assigned' : 'assigning';
-    }
-    await order.save();
-
-    const primaryTaskId = tasks[0] ? String(tasks[0]._id) : params.taskId;
-
-    // Link real MongoDB task ID to PostgreSQL escrow immediately
-    if (params.escrowId && primaryTaskId && !primaryTaskId.startsWith('booknow-pending-')) {
-      try {
-        const items = await BookingItem.find({ orderId: order.orderId }).select('taskId skuSnapshot').lean();
-        await PaymentClient.linkTaskToBookingEscrow({
-          escrowId: params.escrowId,
-          taskId: primaryTaskId,
-          bookingOrderId: order.orderId,
-          lineItemTaskIds: items
-            .filter((li) => li.taskId)
-            .map((li) => ({
-              packageSlug: li.skuSnapshot?.slug,
-              taskId: String(li.taskId),
-            })),
-        });
-      } catch (linkErr: any) {
-        logger.warn('Failed to link real taskId in onPaymentCaptured', {
-          orderId: order.orderId,
-          escrowId: params.escrowId,
-          error: linkErr.message,
-        });
-      }
-    }
-
-    if (autoAssigned && params.escrowId && tasks[0]?.assigneeUid) {
-      try {
-        await PaymentClient.attachPerformerToEscrow({
-          escrowId: params.escrowId,
-          performerUid: tasks[0].assigneeUid,
-        });
-      } catch (err: any) {
-        logger.warn('Failed to attach performer to consultation project escrow after payment', {
-          orderId: order.orderId,
-          escrowId: params.escrowId,
-          error: err.message,
-        });
-      }
-    }
-
-    logger.info('Book Now order marked paid', {
-      orderId: order.orderId,
-      status: order.status,
-      taskId: primaryTaskId,
-      taskCount: tasks.length,
-    });
-
-    return { success: true, order, tasks };
+    throw new ConflictError('Booking state does not allow payment capture');
   }
 
   /** Detect Hourly Helper order from items / pending lines / linked tasks. */
@@ -5727,6 +6828,9 @@ export class BookingService {
     if (item.status === 'cancelled') {
       throw new BadRequestError('This service is already cancelled');
     }
+    if (item.packageGroupId) {
+      throw new BadRequestError('Individual maintenance package visits cannot be cancelled');
+    }
     const task = await Task.findById(item.taskId || taskId);
     if (!task) throw new NotFoundError('Task not found');
     if (task.status !== 'open' && task.status !== 'assigned') {
@@ -5745,6 +6849,207 @@ export class BookingService {
       remainingCategorySubtotal: categoryContext?.remainingCategorySubtotal,
       cancellableServiceCount: categoryContext?.cancellableItems.length,
       blockedServiceCount: categoryContext?.blockedServiceCount,
+    };
+  }
+
+  static async cancelMaintenancePackage(
+    orderId: string,
+    packageGroupId: string,
+    customerUid: string,
+    reason?: string,
+  ) {
+    const order = await BookingOrder.findOne({ orderId });
+    if (!order) throw new NotFoundError('Booking not found');
+    if (order.customerUid !== customerUid) throw new ForbiddenError('Not your booking');
+    if (['cancelled', 'refunded'].includes(order.status)) {
+      throw new BadRequestError(`Cannot cancel booking in status ${order.status}`);
+    }
+
+    const items = await BookingItem.find({ orderId });
+    const packageItems = items
+      .filter((item) => item.packageGroupId === packageGroupId)
+      .sort((a, b) => Number(a.packageVisitNumber || 0) - Number(b.packageVisitNumber || 0));
+    if (!packageItems.length) {
+      throw new NotFoundError('Maintenance package not found in this booking');
+    }
+    if (packageItems.some((item) => item.status === 'cancelled')) {
+      throw new BadRequestError('This maintenance package is already cancelled');
+    }
+    const visitCount = Number(packageItems[0].packageVisitCount || 0);
+    if (
+      visitCount < 2 ||
+      packageItems.length !== visitCount ||
+      packageItems.some((item, index) => Number(item.packageVisitNumber) !== index + 1)
+    ) {
+      throw new BadRequestError('Maintenance package visits are incomplete and cannot be cancelled');
+    }
+
+    const taskIds = packageItems.map((item) => item.taskId).filter(Boolean);
+    const tasks = taskIds.length ? await Task.find({ _id: { $in: taskIds } }) : [];
+    const taskById = new Map(tasks.map((task) => [String(task._id), task]));
+    const completedOrStarted = packageItems.some((item) => {
+      const task = item.taskId ? taskById.get(String(item.taskId)) : undefined;
+      const taskStatus = String(task?.status || '').toLowerCase();
+      return (
+        item.packageScheduleStatus === 'completed' ||
+        (task &&
+          (['completed', 'in_progress', 'started', 'review', 'completed_pending_review'].includes(
+            taskStatus,
+          ) ||
+            Boolean(task.startedAt || task.journeyStarted?.at || task.onTheWayAt || task.arrivedAt)))
+      );
+    });
+    if (completedOrStarted) {
+      throw new BadRequestError('A maintenance package can only be cancelled before Visit 1 begins');
+    }
+
+    const firstVisit = packageItems.find((item) => item.packageVisitNumber === 1);
+    const firstTask = firstVisit?.taskId
+      ? taskById.get(String(firstVisit.taskId))
+      : undefined;
+    if (!firstVisit?.scheduledDate || !firstTask) {
+      throw new BadRequestError('The first package visit must be booked before cancellation');
+    }
+    for (const task of tasks) {
+      if (task.status !== 'open' && task.status !== 'assigned') {
+        throw new BadRequestError('A maintenance package can only be cancelled before Visit 1 begins');
+      }
+    }
+
+    const remainingOutsidePackage = items.filter(
+      (item) => item.status !== 'cancelled' && item.packageGroupId !== packageGroupId,
+    );
+    const firstTaskStartIso = resolveTaskStartForCancellationPolicy({
+      scheduledDate: firstTask.scheduledDate,
+      scheduledTimeStart: firstTask.scheduledTimeStart,
+      timeSlot: firstTask.timeSlot,
+      orderScheduledDate: firstVisit.scheduledDate ?? order.scheduledDate,
+      orderScheduledTimeStart:
+        firstVisit.scheduledTimeStart ?? order.scheduledTimeStart ?? order.timeSlot,
+      orderTimeSlot: order.timeSlot,
+    }).toISOString();
+    let refundFollowUpStatus: BookingRefundFollowUpStatus = order.paidAt
+      ? 'initiated'
+      : 'not_required';
+    let refundFollowUpError: string | undefined;
+    const paymentCancellationResults: unknown[] = [];
+    const cancelledAt = new Date();
+    let allEarlierRefundsSucceeded = true;
+
+    for (let index = 0; index < packageItems.length; index += 1) {
+      const item = packageItems[index];
+      const task = item.taskId ? taskById.get(String(item.taskId)) : undefined;
+      let paymentCancellationResult: unknown = null;
+      if (order.paidAt) {
+        const partnerAssigned = Boolean(task && isHelperAssignedOnTask(task));
+        const partnerReachedLocation =
+          Boolean(task && partnerAssigned && BookingService.isBookNowPartnerReached(task));
+        const paymentLineId =
+          `${pendingBookNowTaskId(orderId)}:maintenance:${encodeURIComponent(packageGroupId)}:visit-${item.packageVisitNumber}`;
+        const refundResult = await PaymentClient.partialRefundBookNowLineItem({
+          bookingOrderId: orderId,
+          taskId: paymentLineId,
+          lineAmountRupees: item.lineTotal,
+          taskStartDate: firstTaskStartIso,
+          assignedAt: task?.assignedAt ? new Date(task.assignedAt).toISOString() : null,
+          reason: reason || 'Maintenance package cancelled by customer before Visit 1',
+          userId: customerUid,
+          taskTitle: task?.title || item.skuSnapshot?.name || 'Maintenance package visit',
+          isLastActiveItem:
+            remainingOutsidePackage.length === 0 &&
+            index === packageItems.length - 1 &&
+            allEarlierRefundsSucceeded,
+          catalogId: item.skuSnapshot?.categorySlug || task?.categorySlug,
+          partnerReachedLocation,
+          partnerAssigned,
+        });
+        if (!refundResult.success) {
+          allEarlierRefundsSucceeded = false;
+          refundFollowUpStatus = 'pending_admin';
+          refundFollowUpError = formatPaymentCancellationError(
+            refundResult.error,
+            'Refund failed for this maintenance package',
+          );
+          logger.error('Maintenance package cancellation refund requires admin review', {
+            orderId,
+            packageGroupId,
+            visitNumber: item.packageVisitNumber,
+            error: refundFollowUpError,
+          });
+        } else {
+          paymentCancellationResult = refundResult;
+          paymentCancellationResults.push(refundResult);
+        }
+      }
+
+      if (task) {
+        task.status = 'cancelled';
+        task.cancelledAt = cancelledAt;
+        task.cancellationReason = reason || 'Maintenance package cancelled by customer';
+        task.cancellationRefundStatus = resolveCancellationRefundStatus(
+          paymentCancellationResult,
+          0,
+          refundFollowUpStatus,
+        );
+        task.cancellationRefundId = extractCancellationRefundId(paymentCancellationResult);
+        await task.save();
+        if (isHelperAssignedOnTask(task)) {
+          void notifyPartnerOnTaskCancelledByCustomer({
+            task,
+            cancellerUid: customerUid,
+            reason: reason || 'Maintenance package cancelled by customer',
+          });
+        }
+      }
+
+      item.status = 'cancelled';
+      item.cancelledAt = cancelledAt;
+      item.cancellationReason = reason || 'Maintenance package cancelled by customer';
+      item.refundFollowUpStatus = refundFollowUpStatus;
+      item.refundFollowUpError = refundFollowUpError;
+      await item.save();
+    }
+
+    if (remainingOutsidePackage.length === 0) {
+      order.status =
+        order.paidAt && refundFollowUpStatus !== 'pending_admin'
+          ? 'refunded'
+          : 'cancelled';
+      order.cancelledAt = cancelledAt;
+      order.cancellationReason = reason || 'Maintenance package cancelled by customer';
+      order.refundFollowUpStatus = refundFollowUpStatus;
+      order.refundFollowUpError = refundFollowUpError;
+    }
+    await order.save();
+
+    void BookingService.notifyCustomerOnBookingCancelled({
+      customerUid,
+      orderId,
+      taskId: String(firstTask._id),
+      taskTitle: firstTask.title || packageItems[0].skuSnapshot?.name || 'Maintenance package',
+      isPaidOrRefund: Boolean(order.paidAt || paymentCancellationResults.length),
+    });
+    await BookingService.notifyOperationsOnBookingCancelled({
+      orderId,
+      taskId: String(firstTask._id),
+      taskTitle: firstTask.title || packageItems[0].skuSnapshot?.name || 'Maintenance package',
+      customerUid,
+      cancellationReason: reason || 'Maintenance package cancelled by customer',
+      refundFollowUpStatus,
+      refundAmount: paymentCancellationResults
+        .map((result) => Number(extractCancellationRefundAmount(result) || 0))
+        .reduce((sum, amount) => sum + amount, 0)
+        .toFixed(2),
+      refundError: refundFollowUpError,
+    });
+
+    return {
+      order,
+      packageGroupId,
+      cancelledVisitCount: packageItems.length,
+      refundFollowUpStatus,
+      refundPending: refundFollowUpStatus === 'pending_admin',
+      paymentCancellationResults,
     };
   }
 
@@ -5770,6 +7075,9 @@ export class BookingService {
     if (!item) throw new NotFoundError('Service not found in this booking');
     if (item.status === 'cancelled') {
       throw new BadRequestError('This service is already cancelled');
+    }
+    if (item.packageGroupId) {
+      throw new BadRequestError('Individual maintenance package visits cannot be cancelled');
     }
 
     // The item endpoint must not turn a single-service action into a whole-order cancellation.
@@ -6030,7 +7338,15 @@ export class BookingService {
       throw new BadRequestError(`Cannot cancel booking in status ${order.status}`);
     }
 
-    const items = await BookingItem.find({ orderId });
+    const items = await BookingItem.find({
+      orderId,
+      status: { $ne: 'cancelled' },
+    });
+    if (items.some((item) => Boolean(item.packageGroupId))) {
+      throw new BadRequestError(
+        'Maintenance packages must be cancelled through the package cancellation action',
+      );
+    }
     const taskIds = items.map((i) => i.taskId).filter(Boolean);
     let refundAttempted = false;
     let paymentCancellationResult: unknown = null;

@@ -24,9 +24,33 @@ router.post(
   '/internal/operations/:orderId/payment',
   asyncHandler(BookingController.linkOperationsBookingPayment),
 );
+router.post(
+  '/internal/operations/:orderId/payment/check',
+  asyncHandler(BookingController.getOperationsBookingPaymentLinks),
+);
 
 router.post('/', authMiddleware, asyncHandler(BookingController.createBooking));
 router.get('/mine', authMiddleware, asyncHandler(BookingController.listMyOrders));
+router.get(
+  '/maintenance-packages/mine',
+  authMiddleware,
+  asyncHandler(BookingController.listMyMaintenancePackages),
+);
+router.post(
+  '/maintenance-packages/:orderId/visits/:itemId/schedule',
+  authMiddleware,
+  asyncHandler(BookingController.scheduleMaintenancePackageVisit),
+);
+router.post(
+  '/maintenance-packages/:orderId/visits/:itemId/reschedule',
+  authMiddleware,
+  asyncHandler(BookingController.rescheduleMaintenancePackageVisit),
+);
+router.post(
+  '/maintenance-packages/:orderId/groups/:packageGroupId/cancel',
+  authMiddleware,
+  asyncHandler(BookingController.cancelMaintenancePackage),
+);
 router.get(
   '/refund-follow-ups/mine',
   authMiddleware,

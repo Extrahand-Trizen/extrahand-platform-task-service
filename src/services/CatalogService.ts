@@ -165,6 +165,17 @@ type BookNowPackageListItem = {
     packageConfig?: {
       visitCount: number;
       validityDays: number;
+      minimumGapDays?: number;
+      advanceBookingWindowDays?: number;
+      reschedulingCutoffHours?: number;
+      samePartnerPreference?: boolean;
+      expiryPolicyText?: string;
+      schedulingPlans?: Array<{
+        planId: 'weekdays_only' | 'all_days';
+        label: string;
+        allowedWeekdays: number[];
+        price: number;
+      }>;
       cancellationPolicyText: string;
     };
   } | null;
@@ -804,16 +815,19 @@ export class CatalogService {
     try {
       await session.withTransaction(async (transactionSession) => {
         let category = await ServiceCategory.findOne({ slug: categorySlug }).session(transactionSession);
-        const isNewCategory = !input.categorySlug;
+        const isNewCategory = !category;
 
         if (isNewCategory) {
-          if (category) {
-            throw new ConflictError(`A category with slug "${categorySlug}" already exists`);
+          const categoryName = input.categoryName?.trim();
+          if (!categoryName) {
+            throw new NotFoundError(
+              'Selected service category was not found and a category name was not provided',
+            );
           }
           const createdCategories = await ServiceCategory.create(
             [{
               slug: categorySlug,
-              name: input.categoryName?.trim(),
+              name: categoryName,
               description: input.categoryDescription?.trim() || '',
               iconUrl: input.categoryIconUrl?.trim() || '',
               sortOrder: input.categorySortOrder ?? 0,
@@ -855,13 +869,15 @@ export class CatalogService {
           await BookNowCategoryContent.findOneAndUpdate(
             { categorySlug },
             {
-              categorySlug,
-              title: input.categoryName?.trim(),
-              description: input.categoryDescription?.trim() || '',
-              heroImageUrl: input.categoryIconUrl?.trim() || '',
-              iconUrl: input.categoryIconUrl?.trim() || '',
-              sortOrder: input.categorySortOrder ?? 0,
-              isActive: true,
+              $setOnInsert: {
+                categorySlug,
+                title: input.categoryName?.trim(),
+                description: input.categoryDescription?.trim() || '',
+                heroImageUrl: input.categoryIconUrl?.trim() || '',
+                iconUrl: input.categoryIconUrl?.trim() || '',
+                sortOrder: input.categorySortOrder ?? 0,
+                isActive: true,
+              },
             },
             { upsert: true, new: true, session: transactionSession },
           );
@@ -1446,6 +1462,17 @@ export class CatalogService {
       packageConfig?: {
         visitCount: number;
         validityDays: number;
+        minimumGapDays?: number;
+        advanceBookingWindowDays?: number;
+        reschedulingCutoffHours?: number;
+        samePartnerPreference?: boolean;
+        expiryPolicyText?: string;
+        schedulingPlans?: Array<{
+          planId: 'weekdays_only' | 'all_days';
+          label: string;
+          allowedWeekdays: number[];
+          price: number;
+        }>;
         cancellationPolicyText: string;
       };
       filterId?: string;
@@ -1508,6 +1535,26 @@ export class CatalogService {
                       packageConfig: {
                         visitCount: Number(content.packageConfig.visitCount || 1),
                         validityDays: Number(content.packageConfig.validityDays || 30),
+                        minimumGapDays: Number(content.packageConfig.minimumGapDays || 0),
+                        advanceBookingWindowDays: Number(
+                          content.packageConfig.advanceBookingWindowDays || 60,
+                        ),
+                        reschedulingCutoffHours: Number(
+                          content.packageConfig.reschedulingCutoffHours ?? 24,
+                        ),
+                        samePartnerPreference:
+                          content.packageConfig.samePartnerPreference === true,
+                        expiryPolicyText: String(content.packageConfig.expiryPolicyText || ''),
+                        ...(Array.isArray(content.packageConfig.schedulingPlans)
+                          ? {
+                              schedulingPlans: content.packageConfig.schedulingPlans.map((plan) => ({
+                                planId: plan.planId,
+                                label: plan.label,
+                                allowedWeekdays: plan.allowedWeekdays,
+                                price: Number(plan.price || 0),
+                              })),
+                            }
+                          : {}),
                         cancellationPolicyText: String(
                           content.packageConfig.cancellationPolicyText || '',
                         ),
@@ -2093,6 +2140,46 @@ export class CatalogService {
       throw new NotFoundError('Book Now service content not found');
     }
     return content;
+  }
+
+  static async deleteSkuContent(id: string) {
+    assertObjectId(id);
+    const content = await BookNowSkuContent.findById(id).lean();
+    if (!content) {
+      throw new NotFoundError('Book Now package not found');
+    }
+    if (Number(content.packageConfig?.visitCount || 1) <= 1) {
+      throw new BadRequestError(
+        'Delete is available only for maintenance packages.',
+      );
+    }
+
+    const categorySlug = normalizeCatalogLookup(
+      resolveCategoryAlias(content.categorySlug),
+    );
+    const category = await ServiceCategory.findOne({
+      slug: categorySlug,
+    }).select('_id').lean();
+    if (category) {
+      await ServiceSku.updateOne(
+        {
+          categoryId: category._id,
+          slug: normalizeCatalogLookup(content.skuSlug),
+        },
+        {
+          $set: {
+            isActive: false,
+          },
+        },
+      );
+    }
+
+    await BookNowSkuContent.deleteOne({ _id: content._id });
+    return {
+      deleted: true,
+      categorySlug: content.categorySlug,
+      skuSlug: content.skuSlug,
+    };
   }
 
   static async listCustomerHomePromotions(includeInactive = false) {

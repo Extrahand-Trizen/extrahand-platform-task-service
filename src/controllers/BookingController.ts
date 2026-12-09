@@ -11,10 +11,10 @@ import {
   buildOperationsBookingTaskScope,
   normalizeOperationsScopeSlug,
 } from '../utils/operationsBookingTaskDescription';
+import { resolveTaskCityFromAddress } from '../utils/resolveTaskArea';
 
 function resolveSavedLocationParts(source: any, address: string): { city: string; pinCode: string } {
   const details = source.addressDetails || {};
-  const parts = address.split(',').map((part) => part.trim()).filter(Boolean);
   let city = String(details.city || source.city || '').trim();
   let pinCode = String(
     details.pinCode || source.pinCode || details.postalCode || source.postalCode || '',
@@ -28,22 +28,12 @@ function resolveSavedLocationParts(source: any, address: string): { city: string
     pinCode = address.match(/\b\d{6}\b/)?.[0] || '';
   }
 
-  const cityParts = parts
-    .map((part) => part.replace(/\b\d{6}\b/g, '').trim())
-    .filter((part) => part && !part.includes('+'));
-  const inferredCity =
-    cityParts.length >= 3
-      ? cityParts[cityParts.length - 3]
-      : cityParts.length >= 2
-        ? cityParts[cityParts.length - 2]
-        : cityParts[0] || '';
-  if (
-    !city ||
-    (cityParts.length > 0 &&
-      !parts.some((part) => part.toLowerCase() === city.toLowerCase()))
-  ) {
-    city = inferredCity || String(details.area || '').trim();
-  }
+  city = resolveTaskCityFromAddress({
+    address,
+    city,
+    state: String(details.state || source.state || ''),
+    pinCode,
+  }) || String(details.area || '').trim();
 
   return { city, pinCode };
 }
@@ -90,10 +80,16 @@ function resolveOneTimeOperationsAddress(source: any): BookingAddress | null {
   if (!source || typeof source !== 'object' || Array.isArray(source)) return null;
   const line1 = String(source.address || '').trim();
   const area = String(source.area || '').trim();
-  const city = String(source.city || '').trim();
+  const rawCity = String(source.city || '').trim();
   const state = String(source.state || '').trim();
   const rawPinCode = String(source.pinCode || '').trim();
   const pinCode = /^\d{6}$/.test(rawPinCode) ? rawPinCode : undefined;
+  const city = resolveTaskCityFromAddress({
+    address: [line1, area].filter(Boolean).join(', '),
+    city: rawCity,
+    state,
+    pinCode,
+  });
   if (!line1 || !city) return null;
   const longitude = Number(source.coordinates?.[0]);
   const latitude = Number(source.coordinates?.[1]);
@@ -343,9 +339,13 @@ export class BookingController {
       req.body?.paymentReference || req.body?.razorpayPaymentId || '',
     ).trim();
     const couponApplied = req.body?.couponApplied;
+    const reassignExistingTask = req.body?.reassignExistingTask;
     const linkedByAdminId = String(req.body?.linkedByAdminId || '').trim();
     if (couponApplied !== undefined && typeof couponApplied !== 'boolean') {
       throw new BadRequestError('couponApplied must be a boolean');
+    }
+    if (reassignExistingTask !== undefined && typeof reassignExistingTask !== 'boolean') {
+      throw new BadRequestError('reassignExistingTask must be a boolean');
     }
     if (
       !paymentReference ||
@@ -358,6 +358,7 @@ export class BookingController {
       orderId: String(req.params.orderId || ''),
       paymentReference,
       couponApplied,
+      reassignExistingTask,
       linkedByAdminId,
     });
     res.json({
@@ -367,6 +368,21 @@ export class BookingController {
         tasks: result.tasks,
       },
     });
+  }
+
+  static async getOperationsBookingPaymentLinks(req: Request, res: Response): Promise<void> {
+    if (String(req.headers['x-service-name'] || '') !== 'main-admin-service') {
+      throw new ForbiddenError('Operations booking access is restricted to the admin service');
+    }
+    const paymentReference = String(req.body?.paymentReference || '').trim();
+    if (!paymentReference) {
+      throw new BadRequestError('Payment reference is required');
+    }
+    const result = await BookingService.getOperationsBookingPaymentLinks({
+      orderId: String(req.params.orderId || ''),
+      paymentReference,
+    });
+    res.json({ success: true, data: result });
   }
 
   static async createBooking(req: AuthenticatedRequest, res: Response): Promise<void> {
@@ -473,6 +489,8 @@ export class BookingController {
       serviceArea: String(req.query.serviceArea || '').trim() || undefined,
       serviceAddress: String(req.query.serviceAddress || '').trim() || undefined,
       state: String(req.query.state || '').trim() || undefined,
+      categorySlug: String(req.query.categorySlug || '').trim() || undefined,
+      skuSlug: String(req.query.skuSlug || '').trim() || undefined,
       lat: Number(req.query.lat),
       lng: Number(req.query.lng),
       preferredHelperGender: ['male', 'female', 'any'].includes(String(req.query.preferredHelperGender || '').trim().toLowerCase())
@@ -576,6 +594,106 @@ export class BookingController {
     const limit = Number(req.query.limit) || 20;
     const page = Number(req.query.page) || 1;
     const data = await BookingService.listOrdersForCustomer(user.uid, limit, page);
+    res.json({ success: true, data });
+  }
+
+  static async listMyMaintenancePackages(
+    req: AuthenticatedRequest,
+    res: Response,
+  ): Promise<void> {
+    const user = req.user;
+    if (!user?.uid) {
+      res.status(401).json({ success: false, error: 'Authentication required' });
+      return;
+    }
+    const data = await BookingService.listMaintenancePackagesForCustomer(user.uid);
+    res.json({ success: true, data });
+  }
+
+  static async scheduleMaintenancePackageVisit(
+    req: AuthenticatedRequest,
+    res: Response,
+  ): Promise<void> {
+    const user = req.user;
+    if (!user?.uid) {
+      res.status(401).json({ success: false, error: 'Authentication required' });
+      return;
+    }
+    const { scheduledDate, scheduledTimeStart, scheduledTimeEnd, timeSlot } = req.body || {};
+    if (
+      typeof scheduledDate !== 'string' ||
+      typeof scheduledTimeStart !== 'string' ||
+      (scheduledTimeEnd !== undefined && typeof scheduledTimeEnd !== 'string') ||
+      (timeSlot !== undefined &&
+        !['morning', 'midday', 'afternoon', 'evening'].includes(String(timeSlot)))
+    ) {
+      throw new BadRequestError('A valid date and time are required');
+    }
+    const data = await BookingService.scheduleMaintenancePackageVisit({
+      orderId: req.params.orderId,
+      itemId: req.params.itemId,
+      customerUid: user.uid,
+      scheduledDate,
+      scheduledTimeStart,
+      scheduledTimeEnd,
+      timeSlot,
+    });
+    res.json({ success: true, data });
+  }
+
+  static async rescheduleMaintenancePackageVisit(
+    req: AuthenticatedRequest,
+    res: Response,
+  ): Promise<void> {
+    const user = req.user;
+    if (!user?.uid) {
+      res.status(401).json({ success: false, error: 'Authentication required' });
+      return;
+    }
+    const { scheduledDate, scheduledTimeStart, scheduledTimeEnd, timeSlot, reason } =
+      req.body || {};
+    if (
+      typeof scheduledDate !== 'string' ||
+      typeof scheduledTimeStart !== 'string' ||
+      (scheduledTimeEnd !== undefined && typeof scheduledTimeEnd !== 'string') ||
+      (timeSlot !== undefined &&
+        !['morning', 'midday', 'afternoon', 'evening'].includes(String(timeSlot))) ||
+      (reason !== undefined && typeof reason !== 'string')
+    ) {
+      throw new BadRequestError('A valid date and time are required');
+    }
+    const data = await BookingService.rescheduleMaintenancePackageVisit({
+      orderId: req.params.orderId,
+      itemId: req.params.itemId,
+      customerUid: user.uid,
+      scheduledDate,
+      scheduledTimeStart,
+      scheduledTimeEnd,
+      timeSlot,
+      reason,
+    });
+    res.json({ success: true, data });
+  }
+
+  static async cancelMaintenancePackage(
+    req: AuthenticatedRequest,
+    res: Response,
+  ): Promise<void> {
+    const user = req.user;
+    if (!user?.uid) {
+      res.status(401).json({ success: false, error: 'Authentication required' });
+      return;
+    }
+    const reason = req.body?.reason;
+    if (reason !== undefined && typeof reason !== 'string') {
+      throw new BadRequestError('reason must be a string');
+    }
+    const data = await BookingService.cancelMaintenancePackage(
+      req.params.orderId,
+      req.params.packageGroupId,
+      user.uid,
+      reason,
+    );
     res.json({ success: true, data });
   }
 
@@ -716,6 +834,10 @@ export class BookingController {
       razorpayPaymentId:
         typeof razorpayPaymentId === 'string' ? razorpayPaymentId : undefined,
     });
+    if (!result.success) {
+      res.status(503).json({ success: false, error: result.error || 'Booking confirmation failed' });
+      return;
+    }
     res.json({ success: true, data: result });
   }
 }

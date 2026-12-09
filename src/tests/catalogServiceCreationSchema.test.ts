@@ -51,8 +51,8 @@ assert.equal(
     categorySlug: 'ac-services',
     categoryName: 'AC Services',
   }).success,
-  false,
-  'A service cannot target both an existing and a new category',
+  true,
+  'A category slug and display name may be provided to create the category when it does not exist',
 );
 assert.equal(
   createCatalogServiceSchema.safeParse({
