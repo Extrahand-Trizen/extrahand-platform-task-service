@@ -4,6 +4,8 @@ type PartnerCancellationJourneyState = {
   arrivedAt?: unknown;
   journeyStarted?: unknown;
   startedAt?: unknown;
+  inProgressAt?: unknown;
+  completedAt?: unknown;
 };
 
 export function hasPartnerJourneyStarted(value: unknown): boolean {
@@ -15,6 +17,16 @@ export function hasPartnerJourneyStarted(value: unknown): boolean {
   return (
     phase === 'on_the_way' ||
     phase === 'arrived' ||
-    Boolean(task.onTheWayAt || task.arrivedAt || task.journeyStarted || task.startedAt)
+    phase === 'started' ||
+    phase === 'in_progress' ||
+    phase === 'completed' ||
+    Boolean(
+      task.onTheWayAt ||
+      task.arrivedAt ||
+      task.journeyStarted ||
+      task.startedAt ||
+      task.inProgressAt ||
+      task.completedAt
+    )
   );
 }

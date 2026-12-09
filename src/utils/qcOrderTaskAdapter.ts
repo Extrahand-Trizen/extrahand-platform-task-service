@@ -170,6 +170,50 @@ export function isQcOrderAvailableForAssignment(order: QcOrderAssignmentState): 
   );
 }
 
+export function normalizeQcCity(city: unknown): string {
+  return String(city || '')
+    .trim()
+    .toLowerCase()
+    .replace(/[.,]/g, '')
+    .replace(/\s+/g, ' ');
+}
+
+export function isSameQcCity(firstCity: unknown, secondCity: unknown): boolean {
+  const first = normalizeQcCity(firstCity);
+  const second = normalizeQcCity(secondCity);
+  return Boolean(first && second && first === second);
+}
+
+export function isQcOrderWithinAvailableRadiusOrSameCity(
+  distanceKm: number | null,
+  partnerCity: unknown,
+  shopCity: unknown,
+  maxDistanceKm: number,
+): boolean {
+  if (distanceKm !== null) {
+    return Number.isFinite(distanceKm) && distanceKm <= maxDistanceKm;
+  }
+  return isSameQcCity(partnerCity, shopCity);
+}
+
+export function canNotifyQcPartnerWithCityFallback(
+  distanceKm: number | null,
+  partnerCity: unknown,
+  shopCity: unknown,
+  eligibilityReasons: string[],
+): boolean {
+  const locationReasons = new Set([
+    'Partner GPS coordinates are missing or invalid',
+    'Shop coordinates are missing or invalid',
+  ]);
+  return (
+    distanceKm === null &&
+    isSameQcCity(partnerCity, shopCity) &&
+    eligibilityReasons.length > 0 &&
+    eligibilityReasons.every((reason) => locationReasons.has(reason))
+  );
+}
+
 export function isQcOrderAvailableForReassignment(
   order: QcOrderAssignmentState,
 ): boolean {

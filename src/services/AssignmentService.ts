@@ -40,7 +40,8 @@ function validCoordinatePair(value: unknown): [number, number] | null {
     longitude < -180 ||
     longitude > 180 ||
     latitude < -90 ||
-    latitude > 90
+    latitude > 90 ||
+    (longitude === 0 && latitude === 0)
   ) {
     return null;
   }
@@ -1302,13 +1303,79 @@ export class AssignmentService {
     taskId: string;
     escrowId?: string;
     unassignedByUid: string;
+    onlyIfNotStarted?: boolean;
+    expectedPartnerUid?: string;
+    expectedPartnerId?: mongoose.Types.ObjectId;
+    reason?: 'service_area_changed';
   }) {
-    const { taskId, escrowId, unassignedByUid } = params;
+    const {
+      taskId,
+      escrowId,
+      unassignedByUid,
+      onlyIfNotStarted,
+      expectedPartnerUid,
+      expectedPartnerId,
+      reason,
+    } = params;
 
-    const task = await Task.findById(taskId);
+    let task = await Task.findById(taskId);
     if (!task) throw new NotFoundError('Task not found');
 
     const oldHelperUid = task.assigneeUid;
+    const acceptedApplicationId = task.acceptedApplicationId;
+
+    if (onlyIfNotStarted) {
+      task = await Task.findOneAndUpdate(
+        {
+          _id: task._id,
+          status: 'assigned',
+          executionPhase: { $nin: ['on_the_way', 'arrived', 'started', 'in_progress', 'completed'] },
+          journeyStarted: { $in: [null] },
+          onTheWayAt: { $in: [null] },
+          arrivedAt: { $in: [null] },
+          startedAt: { $in: [null] },
+          inProgressAt: { $in: [null] },
+          completedAt: { $in: [null] },
+          ...(expectedPartnerUid || expectedPartnerId
+            ? {
+                $or: [
+                  ...(expectedPartnerUid
+                    ? [{ partnerUid: expectedPartnerUid }, { assigneeUid: expectedPartnerUid }]
+                    : []),
+                  ...(expectedPartnerId
+                    ? [{ partnerId: expectedPartnerId }, { assigneeId: expectedPartnerId }]
+                    : []),
+                ],
+              }
+            : {}),
+        },
+        {
+          $set: {
+            assigneeId: null,
+            assigneeUid: null,
+            assignedHelperName: null,
+            assignedToName: null,
+            assigneeName: null,
+            status: 'open',
+            acceptedApplicationId: null,
+            partnerId: null,
+            partnerUid: null,
+            partnerAcceptedAt: null,
+          },
+          $unset: {
+            assignedAt: '',
+            assignmentStatus: '',
+          },
+        },
+        { new: true },
+      );
+      if (!task) {
+        logger.info('Skipped service-area unassignment because the task is no longer unstarted', {
+          taskId,
+        });
+        return { task: null };
+      }
+    }
 
     const activeAssignment = await Assignment.findOne({
       taskId: task._id,
@@ -1329,35 +1396,37 @@ export class AssignmentService {
         assignmentId: activeAssignment._id,
         action: 'manual_unassign',
         actorUid: unassignedByUid,
-        metadata: { oldHelperUid },
+        metadata: { oldHelperUid, ...(reason ? { reason } : {}) },
       });
     } else {
       logger.info('No active assignment record found for unassignment log', { taskId: task._id });
     }
 
     // Remove/cancel the accepted application
-    if (task.acceptedApplicationId) {
-      await TaskApplication.findByIdAndUpdate(task.acceptedApplicationId, {
+    if (acceptedApplicationId) {
+      await TaskApplication.findByIdAndUpdate(acceptedApplicationId, {
         $set: { status: 'cancelled' },
       });
     }
 
-    // Reset task fields
-    task.assigneeId = null;
-    task.assigneeUid = null;
-    task.assignedHelperName = null;
-    task.assignedToName = null;
-    task.assigneeName = null;
-    task.assignedAt = undefined;
-    task.status = 'open';
-    task.assignmentStatus = undefined;
-    task.acceptedApplicationId = null;
-    // Also clear partner fields so normalizeTask's fallback chain doesn't
-    // resurface the old partner when the task is re-fetched after unassign
-    (task as any).partnerId = null;
-    (task as any).partnerUid = null;
-    (task as any).partnerAcceptedAt = null;
-    await task.save();
+    if (!onlyIfNotStarted) {
+      // Reset task fields
+      task.assigneeId = null;
+      task.assigneeUid = null;
+      task.assignedHelperName = null;
+      task.assignedToName = null;
+      task.assigneeName = null;
+      task.assignedAt = undefined;
+      task.status = 'open';
+      task.assignmentStatus = undefined;
+      task.acceptedApplicationId = null;
+      // Also clear partner fields so normalizeTask's fallback chain doesn't
+      // resurface the old partner when the task is re-fetched after unassign
+      (task as any).partnerId = null;
+      (task as any).partnerUid = null;
+      (task as any).partnerAcceptedAt = null;
+      await task.save();
+    }
 
     // Reset escrow performer to pending_assignment
     let resolvedEscrowId = escrowId;
@@ -1400,7 +1469,9 @@ export class AssignmentService {
         await InAppNotificationClient.send({
           userId: task.requesterUid,
           title: 'Helper unassigned',
-          body: `The helper assigned to your task "${task.title}" has been unassigned by operations.`,
+          body: reason === 'service_area_changed'
+            ? `The partner assigned to your task "${task.title}" is no longer available for this service area.`
+            : `The helper assigned to your task "${task.title}" has been unassigned by operations.`,
           type: 'info',
           category: 'taskUpdates',
           data: { taskId, action: 'unassigned' },
@@ -1416,7 +1487,9 @@ export class AssignmentService {
         await InAppNotificationClient.send({
           userId: oldHelperUid,
           title: 'Task unassigned',
-          body: `You have been unassigned from task "${task.title}" by operations.`,
+          body: reason === 'service_area_changed'
+            ? `You have been unassigned from task "${task.title}" because your service area changed.`
+            : `You have been unassigned from task "${task.title}" by operations.`,
           type: 'info',
           category: 'taskUpdates',
           data: { taskId, action: 'unassigned', recipientRole: 'partner' },
@@ -1430,7 +1503,9 @@ export class AssignmentService {
           recipients: [oldHelperUid],
           entity: { type: 'task', id: taskId },
           title: 'Task unassigned',
-          body: `You have been unassigned from task "${task.title}" by operations.`,
+          body: reason === 'service_area_changed'
+            ? `You have been unassigned from task "${task.title}" because your service area changed.`
+            : `You have been unassigned from task "${task.title}" by operations.`,
           data: { taskId, action: 'unassigned', recipientRole: 'partner' },
         });
       } catch (err: any) {
@@ -1442,6 +1517,7 @@ export class AssignmentService {
       taskId,
       oldHelperUid,
       unassignedByUid,
+      reason,
     });
 
     return { task };

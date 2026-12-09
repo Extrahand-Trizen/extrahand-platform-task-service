@@ -3,6 +3,7 @@ import {
   availableQcOrderFilter,
   isQcOrderAvailableForAssignment,
   isQcOrderAvailableForReassignment,
+  isQcOrderWithinAvailableRadiusOrSameCity,
   isTerminalQcOrder,
   unassignedQcOrderFilter,
 } from '../utils/qcOrderTaskAdapter';
@@ -67,3 +68,8 @@ assert.equal(
 );
 assert.equal(isTerminalQcOrder({ status: 'delivered' }), true);
 assert.equal(isTerminalQcOrder({ fulfillmentStatus: 'cancelled' }), true);
+assert.equal(isQcOrderWithinAvailableRadiusOrSameCity(null, ' Hyderabad ', 'hyderabad', 3), true);
+assert.equal(isQcOrderWithinAvailableRadiusOrSameCity(null, 'Hyderabad', 'Secunderabad', 3), false);
+assert.equal(isQcOrderWithinAvailableRadiusOrSameCity(null, '', 'Hyderabad', 3), false);
+assert.equal(isQcOrderWithinAvailableRadiusOrSameCity(2.9, 'Hyderabad', 'Secunderabad', 3), true);
+assert.equal(isQcOrderWithinAvailableRadiusOrSameCity(3.1, 'Hyderabad', 'Hyderabad', 3), false);
