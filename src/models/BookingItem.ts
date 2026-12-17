@@ -17,6 +17,7 @@ export interface IBookingItem extends Document {
   cancelledAt?: Date;
   cancellationReason?: string;
   refundFollowUpStatus?: BookingRefundFollowUpStatus;
+  refundFollowUpAdminUpdatedAt?: Date;
   refundFollowUpError?: string;
   skuSnapshot?: {
     name: string;
@@ -91,8 +92,9 @@ const BookingItemSchema = new Schema<IBookingItem>(
     cancellationReason: String,
     refundFollowUpStatus: {
       type: String,
-      enum: ['not_required', 'initiated', 'pending_admin'],
+      enum: ['not_required', 'initiated', 'pending_admin', 'bank_processing', 'refund_credited'],
     },
+    refundFollowUpAdminUpdatedAt: Date,
     refundFollowUpError: { type: String, trim: true },
     skuSnapshot: {
       name: String,

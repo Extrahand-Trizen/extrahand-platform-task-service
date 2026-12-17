@@ -13,7 +13,12 @@ export type MainAdminNotificationEvent = {
   bookingOrderId?: string;
   customerUid?: string;
   cancellationReason?: string;
-  refundFollowUpStatus?: 'not_required' | 'initiated' | 'pending_admin';
+  refundFollowUpStatus?:
+    | 'not_required'
+    | 'initiated'
+    | 'pending_admin'
+    | 'bank_processing'
+    | 'refund_credited';
   refundAmount?: string;
   refundError?: string;
   occurredAt?: string;

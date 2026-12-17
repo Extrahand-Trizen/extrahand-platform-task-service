@@ -21,8 +21,12 @@ export async function abandonUnpaidBookingOrder(orderId: string, customerUid: st
     return { order, abandoned: false };
   }
 
-  const escrow = await PaymentClient.getEscrowByBookingOrderId(orderId, customerUid);
-  if (!escrow) {
+  const paymentCheck = await PaymentClient.verifyAndMarkUnpaidBookingAbandoned(
+    orderId,
+    customerUid,
+  );
+  const escrow = paymentCheck.escrow;
+  if (!paymentCheck.success || !escrow) {
     throw new ServiceUnavailableError(
       'Payment status could not be verified. Booking details have been retained.',
     );
@@ -57,7 +61,11 @@ export async function abandonUnpaidBookingOrder(orderId: string, customerUid: st
 
   const escrowStatus = String(escrow.status || '').toLowerCase();
   const paymentStatus = String(escrow.paymentStatus || '').toLowerCase();
-  if (paymentStatus !== 'failed' || !['cancelled', 'failed'].includes(escrowStatus)) {
+  if (
+    !paymentCheck.canAbandon ||
+    paymentStatus !== 'failed' ||
+    !['cancelled', 'failed'].includes(escrowStatus)
+  ) {
     return {
       order,
       abandoned: false,

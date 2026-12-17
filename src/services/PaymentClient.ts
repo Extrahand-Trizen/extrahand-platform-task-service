@@ -766,6 +766,46 @@ export class PaymentClient {
     }
   }
 
+  static async verifyAndMarkUnpaidBookingAbandoned(
+    bookingOrderId: string,
+    posterUid: string,
+  ): Promise<{ success: boolean; canAbandon: boolean; escrow?: any; error?: string }> {
+    try {
+      if (!this.baseURL || !this.serviceAuthToken) this.initialize();
+      const response = await axios.post(
+        `${this.baseURL}/api/v1/escrow/booking-order/${encodeURIComponent(bookingOrderId)}/abandon`,
+        { posterUid },
+        {
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Service-Auth': this.serviceAuthToken,
+            'X-Service-Name': 'task-service',
+            'X-User-Id': posterUid,
+          },
+          timeout: 20000,
+        },
+      );
+      return {
+        success: response.data?.success === true,
+        canAbandon: response.data?.canAbandon === true,
+        escrow: response.data?.escrow,
+        error: response.data?.error,
+      };
+    } catch (error) {
+      const axiosError = error as AxiosError<{ error?: string; message?: string }>;
+      logger.warn('Failed to verify unpaid Book Now cancellation', {
+        bookingOrderId,
+        status: axiosError.response?.status,
+        message: axiosError.message,
+      });
+      throw new Error(
+        axiosError.response?.data?.error ||
+          axiosError.response?.data?.message ||
+          'Payment status could not be verified',
+      );
+    }
+  }
+
   /** Per-visit escrow for recurring v2 plans. */
   static async getEscrowByTaskIdAndVisitId(
     taskId: string,

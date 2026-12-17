@@ -12,6 +12,10 @@ router.get(
   '/internal/refund-follow-ups',
   asyncHandler(BookingController.getInternalPendingRefundFollowUps),
 );
+router.patch(
+  '/internal/refund-follow-ups/:id/status',
+  asyncHandler(BookingController.updateInternalRefundFollowUpStatus),
+);
 router.get(
   '/internal/operations/slot-availability',
   asyncHandler(BookingController.getOperationsSlotAvailability),

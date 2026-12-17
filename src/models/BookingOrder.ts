@@ -11,7 +11,16 @@ export type BookingOrderStatus =
   | 'cancelled'
   | 'refunded';
 
-export type BookingRefundFollowUpStatus = 'not_required' | 'initiated' | 'pending_admin';
+export type BookingRefundFollowUpStatus =
+  | 'not_required'
+  | 'initiated'
+  | 'pending_admin'
+  | 'bank_processing'
+  | 'refund_credited';
+export type BookingRefundFollowUpAdminStatus = Exclude<
+  BookingRefundFollowUpStatus,
+  'not_required'
+>;
 
 /** Visit scheduling mode for a single BookingOrder (Instant | Scheduled). Not recurring. */
 export type BookingFulfillmentType = 'instant' | 'scheduled';
@@ -66,6 +75,7 @@ export interface IBookingOrder extends Document {
   cancelledAt?: Date;
   cancellationReason?: string;
   refundFollowUpStatus?: BookingRefundFollowUpStatus;
+  refundFollowUpAdminUpdatedAt?: Date;
   refundFollowUpError?: string;
   /**
    * Snapshot from Hourly Helper cancellation evaluator (idempotency / disputes).
@@ -178,8 +188,9 @@ const BookingOrderSchema = new Schema<IBookingOrder>(
     cancellationReason: String,
     refundFollowUpStatus: {
       type: String,
-      enum: ['not_required', 'initiated', 'pending_admin'],
+      enum: ['not_required', 'initiated', 'pending_admin', 'bank_processing', 'refund_credited'],
     },
+    refundFollowUpAdminUpdatedAt: Date,
     refundFollowUpError: { type: String, trim: true },
     cancellationResult: { type: Schema.Types.Mixed, default: undefined },
     couponId: { type: String, default: null },

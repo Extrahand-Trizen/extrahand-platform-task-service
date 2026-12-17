@@ -412,7 +412,13 @@ export interface ITask extends Document {
   cancelledAt?: Date;
   cancelledById?: mongoose.Types.ObjectId; // ObjectId reference to Profile
   cancellationReason?: string;
-  cancellationRefundStatus?: 'not_required' | 'initiated' | 'pending_admin';
+  cancellationRefundStatus?:
+    | 'not_required'
+    | 'initiated'
+    | 'pending_admin'
+    | 'bank_processing'
+    | 'refund_credited';
+  refundFollowUpAdminUpdatedAt?: Date;
   cancellationRefundId?: string;
   assignmentAttempts?: Array<{
     attempt: number;
@@ -1136,8 +1142,9 @@ const TaskSchema = new Schema<ITask>(
     cancellationReason: String,
     cancellationRefundStatus: {
       type: String,
-      enum: ['not_required', 'initiated', 'pending_admin'],
+      enum: ['not_required', 'initiated', 'pending_admin', 'bank_processing', 'refund_credited'],
     },
+    refundFollowUpAdminUpdatedAt: Date,
     cancellationRefundId: String,
     assignmentAttempts: {
       type: [

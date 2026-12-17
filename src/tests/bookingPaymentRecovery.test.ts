@@ -77,6 +77,13 @@ const failedEscrow = {
   status: 'cancelled',
   paymentStatus: 'failed',
 };
+const capturedEscrow = {
+  ...failedEscrow,
+  escrowId: 'escrow-1',
+  status: 'held',
+  paymentStatus: 'captured',
+  razorpayPaymentId: 'pay-1',
+};
 
 test('abandonment requires definitive failed payment and retains original booking data', async () => {
   const order = makeOrder();
@@ -89,7 +96,11 @@ test('abandonment requires definitive failed payment and retains original bookin
       updateDocument = update;
       return { ...order, status: 'cancelled' };
     }),
-    replaceMethod(PaymentClient, 'getEscrowByBookingOrderId', async () => failedEscrow),
+    replaceMethod(PaymentClient, 'verifyAndMarkUnpaidBookingAbandoned', async () => ({
+      success: true,
+      canAbandon: true,
+      escrow: failedEscrow,
+    })),
   ];
 
   try {
@@ -115,10 +126,10 @@ test('unresolved or captured payment cannot be abandoned', async () => {
       updateCalls += 1;
       return null;
     }),
-    replaceMethod(PaymentClient, 'getEscrowByBookingOrderId', async () => ({
-      ...failedEscrow,
-      status: 'held',
-      paymentStatus: 'captured',
+    replaceMethod(PaymentClient, 'verifyAndMarkUnpaidBookingAbandoned', async () => ({
+      success: true,
+      canAbandon: false,
+      escrow: { ...failedEscrow, status: 'held', paymentStatus: 'captured' },
     })),
   ];
 
@@ -127,10 +138,10 @@ test('unresolved or captured payment cannot be abandoned', async () => {
     assert.equal(result.abandoned, false);
     assert.equal(updateCalls, 0);
 
-    replaceMethod(PaymentClient, 'getEscrowByBookingOrderId', async () => ({
-      ...failedEscrow,
-      status: 'pending',
-      paymentStatus: 'authorized',
+    replaceMethod(PaymentClient, 'verifyAndMarkUnpaidBookingAbandoned', async () => ({
+      success: true,
+      canAbandon: false,
+      escrow: { ...failedEscrow, status: 'pending', paymentStatus: 'authorized' },
     }));
     const unresolved = await abandonUnpaidBookingOrder('booking-1', 'customer-1');
     assert.equal(unresolved.abandoned, false);
@@ -149,7 +160,10 @@ test('payment lookup failure and a concurrent capture fail closed during abandon
       return reads === 1 ? order : { ...order, status: 'payment_processing', paymentStatus: 'captured' };
     }),
     replaceMethod(BookingOrder, 'findOneAndUpdate', async () => null),
-    replaceMethod(PaymentClient, 'getEscrowByBookingOrderId', async () => null),
+    replaceMethod(PaymentClient, 'verifyAndMarkUnpaidBookingAbandoned', async () => ({
+      success: false,
+      canAbandon: false,
+    })),
   ];
 
   try {
@@ -157,7 +171,11 @@ test('payment lookup failure and a concurrent capture fail closed during abandon
       abandonUnpaidBookingOrder('booking-1', 'customer-1'),
       ServiceUnavailableError,
     );
-    replaceMethod(PaymentClient, 'getEscrowByBookingOrderId', async () => failedEscrow);
+    replaceMethod(PaymentClient, 'verifyAndMarkUnpaidBookingAbandoned', async () => ({
+      success: true,
+      canAbandon: false,
+      escrow: failedEscrow,
+    }));
     const result = await abandonUnpaidBookingOrder('booking-1', 'customer-1');
     assert.equal(result.abandoned, false);
     assert.equal(result.order.status, 'payment_processing');
@@ -177,6 +195,7 @@ test('capture recovers an eligible cancelled checkout and duplicate callbacks do
   let materializeCount = 0;
   const restores = [
     replaceMethod(BookingOrder, 'findOne', async () => order),
+    replaceMethod(PaymentClient, 'getEscrowByBookingOrderId', async () => capturedEscrow),
     replaceMethod(BookingOrder, 'findOneAndUpdate', async (
       filter: Record<string, unknown>,
       update: Record<string, unknown>,
@@ -227,6 +246,7 @@ test('capture retries its atomic claim when abandonment wins the initial race', 
   let updateCalls = 0;
   const restores = [
     replaceMethod(BookingOrder, 'findOne', async () => order),
+    replaceMethod(PaymentClient, 'getEscrowByBookingOrderId', async () => capturedEscrow),
     replaceMethod(BookingOrder, 'findOneAndUpdate', async (
       _filter: Record<string, unknown>,
       update: Record<string, unknown>,
@@ -392,6 +412,7 @@ test('missing booking data cannot be acknowledged as a successful capture', asyn
   });
   const restores = [
     replaceMethod(BookingOrder, 'findOne', async () => order),
+    replaceMethod(PaymentClient, 'getEscrowByBookingOrderId', async () => capturedEscrow),
     replaceMethod(BookingOrder, 'findOneAndUpdate', async (_filter: unknown, update: Record<string, unknown>) => {
       Object.assign(order, update.$set);
       return order;
@@ -433,6 +454,7 @@ test('database failure during capture state transition is surfaced', async () =>
   const order = makeOrder();
   const restores = [
     replaceMethod(BookingOrder, 'findOne', async () => order),
+    replaceMethod(PaymentClient, 'getEscrowByBookingOrderId', async () => capturedEscrow),
     replaceMethod(BookingOrder, 'findOneAndUpdate', async () => {
       throw new Error('database unavailable');
     }),
@@ -457,6 +479,7 @@ test('database failure while loading booking items is surfaced for callback retr
   const order = makeOrder();
   const restores = [
     replaceMethod(BookingOrder, 'findOne', async () => order),
+    replaceMethod(PaymentClient, 'getEscrowByBookingOrderId', async () => capturedEscrow),
     replaceMethod(BookingOrder, 'findOneAndUpdate', async (
       _filter: unknown,
       update: Record<string, unknown>,

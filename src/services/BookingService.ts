@@ -1,7 +1,10 @@
 import crypto from 'crypto';
 import mongoose from 'mongoose';
 import Task, { type ITask } from '../models/Task';
-import BookingOrder, { type BookingRefundFollowUpStatus } from '../models/BookingOrder';
+import BookingOrder, {
+  type BookingRefundFollowUpAdminStatus,
+  type BookingRefundFollowUpStatus,
+} from '../models/BookingOrder';
 import { buildOriginalScheduleFields, buildRescheduleHistoryEntry } from '../models/rescheduleHistory';
 import BookingItem, { type IBookingItem } from '../models/BookingItem';
 import ServiceQuotation from '../models/ServiceQuotation';
@@ -838,10 +841,48 @@ function orderScheduleFromLine(line: ResolvedLine | undefined) {
   };
 }
 
+type RefundFollowUpStatusField = 'refundFollowUpStatus' | 'cancellationRefundStatus';
+
+function buildRefundFollowUpStatusFilter(
+  field: RefundFollowUpStatusField,
+  status?: BookingRefundFollowUpAdminStatus,
+): Record<string, unknown> {
+  const adminUpdated = { refundFollowUpAdminUpdatedAt: { $exists: true } };
+
+  if (status === 'pending_admin') {
+    return {
+      $or: [
+        { [field]: 'pending_admin' },
+        { [field]: 'not_required', ...adminUpdated },
+      ],
+    };
+  }
+  if (status) {
+    return { [field]: status, ...adminUpdated };
+  }
+
+  return {
+    $or: [
+      { [field]: 'pending_admin' },
+      {
+        [field]: { $in: ['not_required', 'initiated', 'bank_processing', 'refund_credited'] },
+        ...adminUpdated,
+      },
+    ],
+  };
+}
+
+function normalizeRefundFollowUpStatus(
+  status?: BookingRefundFollowUpStatus,
+): BookingRefundFollowUpAdminStatus {
+  return !status || status === 'not_required' ? 'pending_admin' : status;
+}
+
 export class BookingService {
   static async listPendingRefundFollowUps(params: {
     search?: string;
     postedBy?: 'customer' | 'team_member';
+    status?: BookingRefundFollowUpAdminStatus;
     excludedCustomerIds?: string[];
     limit: number;
     offset: number;
@@ -858,7 +899,7 @@ export class BookingService {
       search
         ? ProfileUtils.getProfileIdentifiersByPhoneSearch(search)
         : Promise.resolve([]),
-      BookingItem.find({ refundFollowUpStatus: 'pending_admin' })
+      BookingItem.find(buildRefundFollowUpStatusFilter('refundFollowUpStatus'))
         .select('_id orderId')
         .lean(),
     ]);
@@ -869,9 +910,10 @@ export class BookingService {
     const phoneMatchProfileObjectIds = phoneMatchCustomerIds.filter((id) =>
       mongoose.isValidObjectId(id),
     );
-    const itemFilter: Record<string, unknown> = {
-      refundFollowUpStatus: 'pending_admin',
-    };
+    const itemConditions: Record<string, unknown>[] = [
+      buildRefundFollowUpStatusFilter('refundFollowUpStatus', params.status),
+    ];
+    const itemFilter: Record<string, unknown> = { $and: itemConditions };
     const [
       tasksWithPendingItems,
       genericFallbackProfileIds,
@@ -884,13 +926,20 @@ export class BookingService {
             .lean(),
           Task.distinct('requesterId', {
             status: 'cancelled',
-            cancellationRefundStatus: 'pending_admin',
-            $or: [
-              { bookingOrderId: { $exists: false } },
-              { bookingOrderId: null },
-              { bookingOrderId: '' },
+            $and: [
+              buildRefundFollowUpStatusFilter(
+                'cancellationRefundStatus',
+                params.status,
+              ),
+              {
+                $or: [
+                  { bookingOrderId: { $exists: false } },
+                  { bookingOrderId: null },
+                  { bookingOrderId: '' },
+                ],
+              },
+              { isTeamPosted: { $exists: false } },
             ],
-            isTeamPosted: { $exists: false },
           }),
         ])
       : [[], []];
@@ -1007,7 +1056,7 @@ export class BookingService {
         orderId: { $in: pendingItemOrderIds },
         $or: customerIdentityFilter,
       });
-      itemFilter.$and = [
+      itemConditions.push(
         {
           $or: phoneSearch
             ? [{ orderId: { $in: customerOrderIds } }]
@@ -1019,18 +1068,21 @@ export class BookingService {
                 { refundFollowUpError: searchRegex },
               ],
         },
-      ];
+      );
     }
 
+    const orderConditions: Record<string, unknown>[] = [
+      buildRefundFollowUpStatusFilter('refundFollowUpStatus', params.status),
+    ];
     const orderFilter: Record<string, unknown> = {
-      refundFollowUpStatus: 'pending_admin',
       ...creatorFilter,
+      $and: orderConditions,
       ...(pendingItemOrderIds.length > 0
         ? { orderId: { $nin: pendingItemOrderIds } }
         : {}),
     };
     if (searchRegex) {
-      orderFilter.$and = [
+      orderConditions.push(
         {
           $or: phoneSearch
             ? [{ customerUid: { $in: phoneMatchCustomerIds } }]
@@ -1044,50 +1096,46 @@ export class BookingService {
                 { refundFollowUpError: searchRegex },
               ],
         },
-      ];
+      );
     }
 
+    const taskConditions: Record<string, unknown>[] = [
+      buildRefundFollowUpStatusFilter('cancellationRefundStatus', params.status),
+      {
+        $or: [
+          { bookingOrderId: { $exists: false } },
+          { bookingOrderId: null },
+          { bookingOrderId: '' },
+        ],
+      },
+    ];
+    if (params.postedBy === 'team_member') {
+      taskConditions.push({
+        $or: [
+          { isTeamPosted: true },
+          {
+            isTeamPosted: { $exists: false },
+            requesterId: { $nin: [...genericCustomerFallbackProfileIds] },
+          },
+        ],
+      });
+    } else if (params.postedBy === 'customer') {
+      taskConditions.push({
+        $or: [
+          { isTeamPosted: false },
+          {
+            isTeamPosted: { $exists: false },
+            requesterId: { $in: [...genericCustomerFallbackProfileIds] },
+          },
+        ],
+      });
+    }
     const taskFilter: Record<string, unknown> = {
       status: 'cancelled',
-      cancellationRefundStatus: 'pending_admin',
-      $or: [
-        { bookingOrderId: { $exists: false } },
-        { bookingOrderId: null },
-        { bookingOrderId: '' },
-      ],
-      ...(params.postedBy === 'team_member'
-        ? {
-            $and: [
-              {
-                $or: [
-                  { isTeamPosted: true },
-                  {
-                    isTeamPosted: { $exists: false },
-                    requesterId: { $nin: [...genericCustomerFallbackProfileIds] },
-                  },
-                ],
-              },
-            ],
-          }
-        : params.postedBy === 'customer'
-          ? {
-              $and: [
-                {
-                  $or: [
-                    { isTeamPosted: false },
-                    {
-                      isTeamPosted: { $exists: false },
-                      requesterId: { $in: [...genericCustomerFallbackProfileIds] },
-                    },
-                  ],
-                },
-              ],
-            }
-          : {}),
+      $and: taskConditions,
     };
     if (searchRegex) {
-      taskFilter.$and = [
-        ...(Array.isArray(taskFilter.$and) ? taskFilter.$and : []),
+      taskConditions.push(
         {
           $or: phoneSearch
             ? [
@@ -1117,7 +1165,7 @@ export class BookingService {
                   : []),
               ],
         },
-      ];
+      );
     }
 
     const fetchLimit = params.offset + params.limit;
@@ -1176,6 +1224,7 @@ export class BookingService {
           bookingItemId: String(item._id),
           taskId,
           taskTitle: task?.title,
+          refundFollowUpStatus: normalizeRefundFollowUpStatus(item.refundFollowUpStatus),
           customerUid: order?.customerUid,
           postedBy: isTeamPosted ? 'team_member' : 'customer',
           teamMemberId: order?.operationsCreatedBy,
@@ -1189,6 +1238,7 @@ export class BookingService {
       ...orders.map((order) => ({
         id: `order:${order.orderId}`,
         bookingOrderId: order.orderId,
+        refundFollowUpStatus: normalizeRefundFollowUpStatus(order.refundFollowUpStatus),
         customerUid: order.customerUid,
         postedBy:
           order.operationsCreated ||
@@ -1207,6 +1257,7 @@ export class BookingService {
         id: `task:${String(task._id)}`,
         taskId: String(task._id),
         taskTitle: task.title,
+        refundFollowUpStatus: normalizeRefundFollowUpStatus(task.cancellationRefundStatus),
         customerUid: task.requesterUid,
         postedBy:
           typeof task.isTeamPosted === 'boolean'
@@ -1254,19 +1305,30 @@ export class BookingService {
       orderIds.length > 0
         ? BookingItem.find({
             orderId: { $in: orderIds },
-            refundFollowUpStatus: 'pending_admin',
+            $or: [
+              { refundFollowUpStatus: 'pending_admin' },
+              { refundFollowUpAdminUpdatedAt: { $exists: true } },
+            ],
           }).lean()
         : Promise.resolve([]),
       BookingOrder.find({
         customerUid: { $in: customerIdentities },
-        refundFollowUpStatus: 'pending_admin',
+        $or: [
+          { refundFollowUpStatus: 'pending_admin' },
+          { refundFollowUpAdminUpdatedAt: { $exists: true } },
+        ],
       })
-        .select('orderId customerUid total serviceType bookingKind refundFollowUpError cancelledAt updatedAt createdAt operationsCreated')
+        .select('orderId customerUid total serviceType bookingKind refundFollowUpStatus refundFollowUpError cancelledAt updatedAt createdAt operationsCreated')
         .lean(),
       Task.find({
         status: 'cancelled',
-        cancellationRefundStatus: 'pending_admin',
         $and: [
+          {
+            $or: [
+              { cancellationRefundStatus: 'pending_admin' },
+              { refundFollowUpAdminUpdatedAt: { $exists: true } },
+            ],
+          },
           {
             $or: [
               { requesterUid: { $in: customerIdentities } },
@@ -1315,7 +1377,7 @@ export class BookingService {
           taskTitle: taskId ? taskTitleById.get(taskId) : undefined,
           serviceName: item.skuSnapshot?.name || item.skuSnapshot?.slug || 'Book Now service',
           occurredAt: (item.cancelledAt || item.updatedAt || item.createdAt)?.toISOString(),
-          refundFollowUpStatus: item.refundFollowUpStatus,
+          refundFollowUpStatus: normalizeRefundFollowUpStatus(item.refundFollowUpStatus),
           refundError: item.refundFollowUpError || order?.refundFollowUpError,
         };
       }),
@@ -1326,7 +1388,7 @@ export class BookingService {
           bookingOrderId: order.orderId,
           serviceName: order.serviceType || order.bookingKind || 'Booking',
           occurredAt: (order.cancelledAt || order.updatedAt || order.createdAt)?.toISOString(),
-          refundFollowUpStatus: order.refundFollowUpStatus,
+          refundFollowUpStatus: normalizeRefundFollowUpStatus(order.refundFollowUpStatus),
           refundError: order.refundFollowUpError,
         })),
       ...genericTasks.map((task) => ({
@@ -1335,7 +1397,7 @@ export class BookingService {
         taskTitle: task.title,
         serviceName: task.title || 'Cancelled work',
         occurredAt: (task.cancelledAt || task.updatedAt || task.createdAt)?.toISOString(),
-        refundFollowUpStatus: task.cancellationRefundStatus,
+        refundFollowUpStatus: normalizeRefundFollowUpStatus(task.cancellationRefundStatus),
       })),
     ];
 
@@ -1344,6 +1406,75 @@ export class BookingService {
         new Date(String(right.occurredAt || 0)).getTime() -
         new Date(String(left.occurredAt || 0)).getTime(),
     );
+  }
+
+  static async updateRefundFollowUpStatus(
+    id: string,
+    status: BookingRefundFollowUpAdminStatus,
+  ): Promise<{ id: string; refundFollowUpStatus: BookingRefundFollowUpAdminStatus }> {
+    if (id.startsWith('order:')) {
+      const orderId = id.slice('order:'.length);
+      const order = await BookingOrder.findOne({ orderId });
+      if (!order) throw new NotFoundError('Refund follow-up booking was not found');
+      order.refundFollowUpStatus = status;
+      order.refundFollowUpAdminUpdatedAt = new Date();
+      await order.save();
+      return { id, refundFollowUpStatus: status };
+    }
+
+    if (id.startsWith('task:')) {
+      const taskId = id.slice('task:'.length);
+      if (!mongoose.isValidObjectId(taskId)) {
+        throw new BadRequestError('Invalid refund follow-up task id');
+      }
+      const task = await Task.findById(taskId);
+      if (!task) throw new NotFoundError('Refund follow-up task was not found');
+      task.cancellationRefundStatus = status;
+      task.refundFollowUpAdminUpdatedAt = new Date();
+      await task.save();
+      return { id, refundFollowUpStatus: status };
+    }
+
+    if (!mongoose.isValidObjectId(id)) {
+      throw new BadRequestError('Invalid refund follow-up id');
+    }
+    const item = await BookingItem.findById(id);
+    if (!item) throw new NotFoundError('Refund follow-up booking item was not found');
+    const adminUpdatedAt = new Date();
+    item.refundFollowUpStatus = status;
+    item.refundFollowUpAdminUpdatedAt = adminUpdatedAt;
+    await item.save();
+
+    const order = await BookingOrder.findOne({ orderId: item.orderId });
+    if (order) {
+      if (status === 'pending_admin') {
+        order.refundFollowUpStatus = 'pending_admin';
+      } else if (order.refundFollowUpStatus === 'pending_admin') {
+        const relatedItems = await BookingItem.find({ orderId: item.orderId })
+          .select('refundFollowUpStatus')
+          .lean();
+        order.refundFollowUpStatus = relatedItems.some(
+          (relatedItem) => relatedItem.refundFollowUpStatus === 'pending_admin',
+        )
+          ? 'pending_admin'
+          : relatedItems.some((relatedItem) => relatedItem.refundFollowUpStatus === 'initiated')
+            ? 'initiated'
+            : status;
+      }
+      order.refundFollowUpAdminUpdatedAt = adminUpdatedAt;
+      await order.save();
+    }
+
+    if (item.taskId) {
+      const task = await Task.findById(item.taskId);
+      if (task) {
+        task.cancellationRefundStatus = status;
+        task.refundFollowUpAdminUpdatedAt = adminUpdatedAt;
+        await task.save();
+      }
+    }
+
+    return { id, refundFollowUpStatus: status };
   }
 
   static async getFirstBookingEligibleCustomerUids(uids: string[]): Promise<string[]> {
@@ -2751,7 +2882,8 @@ export class BookingService {
             extraCoinsDiscount: coinDiscountRequest,
             totalPaid: Math.max(0, pricing.total - coinDiscountRequest),
           },
-          bookNowLineItems: resolvedLinesWithSchedule.map((line) => ({
+          bookNowLineItems: resolvedLinesWithSchedule.map((line, checkoutLineIndex) => ({
+            checkoutLineIndex,
             taskId: line.packageGroupId && line.packageVisitNumber
               ? `${placeholderTaskId}:maintenance:${encodeURIComponent(line.packageGroupId)}:visit-${line.packageVisitNumber}`
               : `${placeholderTaskId}:${line.packageSlug}`,
@@ -3188,6 +3320,7 @@ export class BookingService {
 	          },
           bookNowLineItems: [
             {
+	              checkoutLineIndex: 0,
 	              taskId: `${placeholderTaskId}:${pendingLine.packageSlug}`,
 	              taskTitle: plan.projectTitle,
 	              lineAmountRupees: paymentTotals.total,
@@ -5287,10 +5420,15 @@ export class BookingService {
     if (order.customerUid !== customerUid) throw new ForbiddenError('Not your booking');
 
     if (order.status === 'payment_processing') {
+      const escrow = await PaymentClient.getEscrowByBookingOrderId(orderId, customerUid);
+      if (!escrow || String(escrow.paymentStatus || '').toLowerCase() !== 'captured') {
+        throw new ServiceUnavailableError('Payment has not been confirmed yet.');
+      }
       return this.onPaymentCaptured({
         bookingOrderId: order.orderId,
-        escrowId: String(order.paymentEscrowId || ''),
-        razorpayOrderId: String(order.razorpayOrderId || ''),
+        escrowId: String(escrow.escrowId || ''),
+        razorpayOrderId: String(escrow.razorpayOrderId || ''),
+        razorpayPaymentId: String(escrow.razorpayPaymentId || ''),
         taskId: pendingBookNowTaskId(order.orderId),
       });
     }
@@ -5385,7 +5523,13 @@ export class BookingService {
 
     const escrow = await PaymentClient.getEscrowByEscrowId(escrowId);
     const escrowStatus = String(escrow?.status || '').toLowerCase();
-    if (!escrow || !['held', 'completed', 'released'].includes(escrowStatus)) {
+    if (
+      !escrow ||
+      String(escrow.paymentStatus || '').toLowerCase() !== 'captured' ||
+      !['held', 'completed', 'released'].includes(escrowStatus) ||
+      String(escrow.bookingOrderId || '').trim() !== orderId ||
+      String(escrow.razorpayOrderId || '').trim() !== razorpayOrderId
+    ) {
       throw new BadRequestError('Payment has not been captured yet. Please wait a moment and try again.');
     }
 
@@ -5393,8 +5537,88 @@ export class BookingService {
       bookingOrderId: orderId,
       escrowId,
       razorpayOrderId,
+      razorpayPaymentId: String(escrow.razorpayPaymentId || ''),
       taskId: pendingBookNowTaskId(orderId),
     });
+  }
+
+  private static async getPaymentMaterializationSummary(
+    order: Pick<InstanceType<typeof BookingOrder>, 'orderId' | 'pendingLines'>,
+  ) {
+    const items = await BookingItem.find({ orderId: order.orderId }).sort({
+      checkoutLineIndex: 1,
+      createdAt: 1,
+    });
+    const pendingLines = (order.pendingLines || []) as PendingBookingLine[];
+    const deferredItems = items.filter((item, index) => {
+      const lineIndex = Number.isInteger(item.checkoutLineIndex) ? item.checkoutLineIndex! : index;
+      const line = pendingLines[lineIndex] as PendingBookingLine | undefined;
+      return (
+        item.packageScheduleStatus === 'pending' &&
+        (!line?.scheduledDate || !line.scheduledTimeStart)
+      );
+    });
+    const deferredItemIds = new Set(deferredItems.map((item) => String(item._id)));
+    const requiredItems = items.filter((item) => !deferredItemIds.has(String(item._id)));
+    const linkedIds = requiredItems.map((item) => item.taskId).filter(Boolean);
+    const itemIds = requiredItems.map((item) => String(item._id));
+    const tasks = linkedIds.length || itemIds.length
+      ? await Task.find({
+          $or: [
+            ...(linkedIds.length ? [{ _id: { $in: linkedIds } }] : []),
+            ...(itemIds.length ? [{ bookingItemId: { $in: itemIds } }] : []),
+          ],
+        }).lean()
+      : [];
+    const tasksById = new Map(tasks.map((task) => [String(task._id), task]));
+    const tasksByBookingItemId = new Map(
+      tasks.filter((task) => task.bookingItemId).map((task) => [String(task.bookingItemId), task]),
+    );
+    const taskByItem = new Map(
+      requiredItems.map((item) => {
+        const itemId = String(item._id);
+        const linkedTask = item.taskId ? tasksById.get(String(item.taskId)) : undefined;
+        return [itemId, linkedTask || tasksByBookingItemId.get(itemId)];
+      }),
+    );
+    const materializedTasks = Array.from(
+      new Map(
+        Array.from(taskByItem.values())
+          .filter((task): task is NonNullable<typeof task> => Boolean(task))
+          .map((task) => [String(task._id), task]),
+      ).values(),
+    );
+    const taskIds = materializedTasks.map((task) => String(task._id));
+    const expectedBookingLines = Math.max(pendingLines.length, items.length);
+    const deferredLineCount = deferredItems.length;
+    const requiredTaskCount = Math.max(0, expectedBookingLines - deferredLineCount);
+    const allRequiredLinesMaterialized =
+      requiredItems.length === requiredTaskCount &&
+      requiredItems.every((item) => Boolean(taskByItem.get(String(item._id))));
+    const taskLines = requiredItems.flatMap((item, index) => {
+      const task = taskByItem.get(String(item._id));
+      if (!task) return [];
+      return [{
+        checkoutLineIndex: Number.isInteger(item.checkoutLineIndex)
+          ? item.checkoutLineIndex!
+          : index,
+        bookingItemId: String(item._id),
+        taskId: String(task._id),
+      }];
+    });
+
+    return {
+      bookingOrderId: order.orderId,
+      paymentConfirmationStatus: 'captured' as const,
+      expectedBookingLines,
+      requiredTaskCount,
+      deferredLineCount,
+      materializedTaskCount: taskIds.length,
+      taskIds,
+      tasks: materializedTasks,
+      taskLines,
+      allRequiredLinesMaterialized,
+    };
   }
 
   static async getOrderForCustomer(orderId: string, customerUid: string) {
@@ -5411,8 +5635,20 @@ export class BookingService {
       isDeletedByCustomer: { $ne: true },
       isDeletedBySupport: { $ne: true },
     }).lean();
+    const materialization = await this.getPaymentMaterializationSummary(order);
 
-    return { order, items, tasks };
+    return {
+      order,
+      items,
+      tasks,
+      paymentMaterialization: {
+        ...materialization,
+        paymentConfirmationStatus:
+          String(order.paymentStatus || '').toLowerCase() === 'captured'
+            ? 'captured'
+            : String(order.paymentStatus || 'pending').toLowerCase(),
+      },
+    };
   }
 
   static async findOrderIdForTask(taskId: string, customerUid: string): Promise<string | null> {
@@ -5978,6 +6214,28 @@ export class BookingService {
       logger.warn('Payment captured for unknown booking', params);
       return { success: false, error: 'Booking not found' };
     }
+    const escrow = await PaymentClient.getEscrowByBookingOrderId(params.bookingOrderId);
+    if (!escrow) {
+      throw new ServiceUnavailableError('Captured booking payment could not be verified');
+    }
+    const escrowPaymentId = String(escrow.razorpayPaymentId || '').trim();
+    const expectedAmountPaise = Math.round(Number(order.total) * 100);
+    if (
+      String(escrow.bookingOrderId || '').trim() !== params.bookingOrderId ||
+      String(escrow.escrowId || '').trim() !== params.escrowId ||
+      String(escrow.razorpayOrderId || '').trim() !== params.razorpayOrderId ||
+      String(escrow.paymentStatus || '').toLowerCase() !== 'captured' ||
+      !['held', 'completed', 'released'].includes(String(escrow.status || '').toLowerCase()) ||
+      !escrowPaymentId ||
+      (params.razorpayPaymentId && params.razorpayPaymentId !== escrowPaymentId) ||
+      String(escrow.currency || '').toUpperCase() !== 'INR' ||
+      !Number.isSafeInteger(expectedAmountPaise) ||
+      Number(escrow.amount) !== expectedAmountPaise
+    ) {
+      throw new ConflictError('Captured payment does not match the booking');
+    }
+    params = { ...params, razorpayPaymentId: escrowPaymentId };
+
     let duplicateCapture = ['payment_processing', 'paid', 'assigning', 'assigned'].includes(
       order.status,
     );
@@ -6120,8 +6378,14 @@ export class BookingService {
     ) {
       // Heal capture races: status may flip before Task.create succeeds (e.g. invalid category).
       const items = await BookingItem.find({ orderId: order.orderId }).select('taskId').lean();
+      const linkedTaskIds = items.map((item) => item.taskId).filter(Boolean);
+      const linkedTasks = linkedTaskIds.length
+        ? await Task.find({ _id: { $in: linkedTaskIds } }).select('_id').lean()
+        : [];
+      const existingTaskIds = new Set(linkedTasks.map((task) => String(task._id)));
       const missingTasks =
-        Boolean(order.pendingLines?.length) || items.some((item) => !item.taskId);
+        Boolean(order.pendingLines?.length) ||
+        items.some((item) => !item.taskId || !existingTaskIds.has(String(item.taskId)));
       if (missingTasks) {
         await this.materializeBookingTasks(order);
       }
@@ -6150,19 +6414,22 @@ export class BookingService {
         order.paidAt = new Date();
         changed = true;
       }
-      const existingItems = await BookingItem.find({ orderId: order.orderId }).select('taskId skuSnapshot').lean();
+      const materialization = await this.getPaymentMaterializationSummary(order);
+      const existingItems = await BookingItem.find({ orderId: order.orderId })
+        .select('taskId skuSnapshot')
+        .lean();
       const taskIds = existingItems.map((i) => i.taskId).filter(Boolean);
       const existingTasks = taskIds.length ? await Task.find({ _id: { $in: taskIds } }).lean() : [];
       if (
-        !order.pendingLines?.length &&
-        (!existingItems.length || existingTasks.length < existingItems.length)
+        !existingItems.length ||
+        !materialization.allRequiredLinesMaterialized
       ) {
         throw new ConflictError('Captured payment has incomplete booking data and cannot be confirmed');
       }
       if (
         order.status === 'payment_processing' &&
-        existingItems.length > 0 &&
-        existingTasks.length === existingItems.length
+        materialization.requiredTaskCount > 0 &&
+        materialization.materializedTaskCount === materialization.requiredTaskCount
       ) {
         order.status =
           existingTasks.length > 0 && existingTasks.every((task) => Boolean(task.assigneeUid))
@@ -6249,7 +6516,7 @@ export class BookingService {
         success: true,
         ...(duplicateCapture ? { duplicate: true } : {}),
         order,
-        tasks: existingTasks,
+        ...materialization,
       };
     }
     throw new ConflictError('Booking state does not allow payment capture');
@@ -7336,6 +7603,12 @@ export class BookingService {
     if (order.customerUid !== customerUid) throw new ForbiddenError('Not your booking');
     if (['cancelled', 'refunded'].includes(order.status)) {
       throw new BadRequestError(`Cannot cancel booking in status ${order.status}`);
+    }
+    if (order.status === 'awaiting_payment' && !order.paidAt) {
+      return abandonUnpaidBookingOrder(orderId, customerUid);
+    }
+    if (order.status === 'payment_processing' && !order.paidAt) {
+      throw new ConflictError('Payment confirmation is in progress; booking was not cancelled');
     }
 
     const items = await BookingItem.find({

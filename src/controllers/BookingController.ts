@@ -135,6 +135,20 @@ export class BookingController {
       }
       postedBy = rawPostedBy;
     }
+    const rawStatus = req.query.status;
+    let status: 'pending_admin' | 'initiated' | 'bank_processing' | 'refund_credited' | undefined;
+    if (rawStatus !== undefined) {
+      if (
+        typeof rawStatus !== 'string' ||
+        (rawStatus !== 'pending_admin' &&
+          rawStatus !== 'initiated' &&
+          rawStatus !== 'bank_processing' &&
+          rawStatus !== 'refund_credited')
+      ) {
+        throw new BadRequestError('status must be pending_admin, initiated, bank_processing, or refund_credited');
+      }
+      status = rawStatus;
+    }
     const excludedCustomerIds =
       typeof req.query.excludedCustomerIds === 'string'
         ? req.query.excludedCustomerIds.split(',').map((id) => id.trim()).filter(Boolean)
@@ -142,6 +156,7 @@ export class BookingController {
     const result = await BookingService.listPendingRefundFollowUps({
       search,
       postedBy,
+      status,
       excludedCustomerIds,
       limit,
       offset,
@@ -157,6 +172,25 @@ export class BookingController {
         pages: Math.ceil(result.total / limit),
       },
     });
+  }
+
+  static async updateInternalRefundFollowUpStatus(req: Request, res: Response): Promise<void> {
+    if (String(req.headers['x-service-name'] || '') !== 'main-admin-service') {
+      throw new ForbiddenError('Refund follow-up access is restricted to the admin service');
+    }
+
+    const status = req.body?.status;
+    if (
+      status !== 'pending_admin' &&
+      status !== 'initiated' &&
+      status !== 'bank_processing' &&
+      status !== 'refund_credited'
+    ) {
+      throw new BadRequestError('status must be pending_admin, initiated, bank_processing, or refund_credited');
+    }
+
+    const data = await BookingService.updateRefundFollowUpStatus(req.params.id, status);
+    res.json({ success: true, data });
   }
 
   static async getOperationsSlotAvailability(req: Request, res: Response): Promise<void> {
