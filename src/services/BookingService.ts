@@ -1298,7 +1298,7 @@ export class BookingService {
         ? new mongoose.Types.ObjectId(profileId)
         : undefined;
     const orders = await BookingOrder.find({ customerUid: { $in: customerIdentities } })
-      .select('orderId customerUid total serviceType bookingKind refundFollowUpStatus refundFollowUpError cancelledAt updatedAt createdAt operationsCreated')
+      .select('orderId customerUid total serviceType bookingKind refundFollowUpStatus refundFollowUpAdminUpdatedAt refundFollowUpError cancelledAt updatedAt createdAt operationsCreated')
       .lean();
     const orderIds = orders.map((order) => order.orderId);
     const [pendingItems, pendingOrders, genericTasks] = await Promise.all([
@@ -1318,7 +1318,7 @@ export class BookingService {
           { refundFollowUpAdminUpdatedAt: { $exists: true } },
         ],
       })
-        .select('orderId customerUid total serviceType bookingKind refundFollowUpStatus refundFollowUpError cancelledAt updatedAt createdAt operationsCreated')
+        .select('orderId customerUid total serviceType bookingKind refundFollowUpStatus refundFollowUpAdminUpdatedAt refundFollowUpError cancelledAt updatedAt createdAt operationsCreated')
         .lean(),
       Task.find({
         status: 'cancelled',
@@ -1344,7 +1344,7 @@ export class BookingService {
           },
         ],
       })
-        .select('_id title budget cancellationRefundStatus cancelledAt updatedAt createdAt')
+        .select('_id title budget cancellationRefundStatus refundFollowUpAdminUpdatedAt cancelledAt updatedAt createdAt')
         .lean(),
     ]);
 
@@ -1377,6 +1377,7 @@ export class BookingService {
           taskTitle: taskId ? taskTitleById.get(taskId) : undefined,
           serviceName: item.skuSnapshot?.name || item.skuSnapshot?.slug || 'Book Now service',
           occurredAt: (item.cancelledAt || item.updatedAt || item.createdAt)?.toISOString(),
+          statusUpdatedAt: item.refundFollowUpAdminUpdatedAt?.toISOString(),
           refundFollowUpStatus: normalizeRefundFollowUpStatus(item.refundFollowUpStatus),
           refundError: item.refundFollowUpError || order?.refundFollowUpError,
         };
@@ -1388,6 +1389,7 @@ export class BookingService {
           bookingOrderId: order.orderId,
           serviceName: order.serviceType || order.bookingKind || 'Booking',
           occurredAt: (order.cancelledAt || order.updatedAt || order.createdAt)?.toISOString(),
+          statusUpdatedAt: order.refundFollowUpAdminUpdatedAt?.toISOString(),
           refundFollowUpStatus: normalizeRefundFollowUpStatus(order.refundFollowUpStatus),
           refundError: order.refundFollowUpError,
         })),
@@ -1397,14 +1399,15 @@ export class BookingService {
         taskTitle: task.title,
         serviceName: task.title || 'Cancelled work',
         occurredAt: (task.cancelledAt || task.updatedAt || task.createdAt)?.toISOString(),
+        statusUpdatedAt: task.refundFollowUpAdminUpdatedAt?.toISOString(),
         refundFollowUpStatus: normalizeRefundFollowUpStatus(task.cancellationRefundStatus),
       })),
     ];
 
     return rows.sort(
       (left, right) =>
-        new Date(String(right.occurredAt || 0)).getTime() -
-        new Date(String(left.occurredAt || 0)).getTime(),
+        new Date(String(right.statusUpdatedAt || right.occurredAt || 0)).getTime() -
+        new Date(String(left.statusUpdatedAt || left.occurredAt || 0)).getTime(),
     );
   }
 
